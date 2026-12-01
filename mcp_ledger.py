@@ -36,7 +36,7 @@ TABLES = ("ledger_detail", "ledger_summary", "ledger_sync_runs", "ledger_loaded_
 # Filled by claims_data.py; described only once they exist and the reader login can read them.
 EXTRA_TABLES = ("fba_reimbursements", "fba_customer_returns", "claims_sync_runs",
                 "payment_claims", "payment_agent_runs", "sku_costs", "sku_cost_uploads",
-                "amazon_sourcing_costs", "amazon_cost_files", "case_emails",
+                "amazon_sourcing_costs", "amazon_cost_files", "case_emails", "case_replies",
                 "inbound_shipments", "inbound_shipment_items", "shipment_agent_runs", "shipment_board_refs", "shipment_claims", "shipment_cases", "inbound_items_all", "inbound_closed",
                 "refund_events", "refund_windows", "refund_agent_runs", "refund_watch", "weekly_reports",
                 "warehouse_claims", "warehouse_agent_runs")
