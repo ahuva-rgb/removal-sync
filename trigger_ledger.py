@@ -55,6 +55,12 @@ if os.environ.get("REFUND_AGENT", "1") != "0":
     except requests.RequestException as exc:
         print("refunds agent: request failed:", exc)
 
+try:   # Agent 1: warehouse losses never paid. Preview only until WAREHOUSE_AGENT_LIVE=1.
+    r = requests.post(f"{url}/agents/warehouse/run", headers=headers, timeout=120)
+    print("warehouse agent:", r.status_code, r.text)
+except requests.RequestException as exc:
+    print("warehouse agent: request failed:", exc)
+
 try:   # the Monday report: saves a preview every day, creates the task on Mondays when it is switched on
     r = requests.post(f"{url}/agents/report/run", headers=headers, timeout=120)
     print("weekly report:", r.status_code, r.text)
