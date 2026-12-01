@@ -55,6 +55,10 @@ def ensure_tables(conn):
             CREATE TABLE IF NOT EXISTS warehouse_agent_runs (
                 id bigserial PRIMARY KEY, started_at timestamptz DEFAULT now(), finished_at timestamptz,
                 status text, summary text, error text);""")
+        try:   # let the read-only connector see the list
+            cur.execute("GRANT SELECT ON warehouse_claims, warehouse_agent_runs TO ledger_reader")
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------------ logic ---
