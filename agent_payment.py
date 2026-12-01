@@ -346,6 +346,11 @@ def classify(group: dict, adjustments: list[dict], returns: list[dict],
     if any(pat in (group["sku"] or "").upper() for pat in _skip_patterns()):
         return {**out, "verdict": "skipped_sku"}
 
+    if group["reason"] in ORDER_REASONS:
+        # Cassie, Dec 1: Amazon values a customer return claim on the refund given to the customer minus fees,
+        # not on sourcing cost. A sourcing-cost dispute on these is declined every time, so no task.
+        return {**out, "verdict": "refund_based_not_sourcing_cost"}
+
     if group["reason"] in INBOUND_REASONS:
         status, loss_date, loss_fc = "SELLABLE", approval, None
         rule, pct = "New unit lost or damaged on the way in", 100
@@ -619,16 +624,20 @@ def close_obsolete(conn, token: str, fresh: dict, today: date, apply: bool) -> d
       damaged before the warehouse re-labelled it and 50% is what was paid;
     - Amazon's 60-day window has passed and no case was ever opened."""
     with conn.cursor() as cur:
-        cur.execute("""SELECT reimbursement_id, sku, asana_task_gid, deadline, pct, case_id, sas_case_id, shortfall
+        cur.execute("""SELECT reimbursement_id, sku, asana_task_gid, deadline, pct, case_id, sas_case_id, shortfall, reason
                        FROM payment_claims WHERE asana_task_gid IS NOT NULL AND task_completed_at IS NULL""")
         rows = cur.fetchall()
     closed_sec = next((x["gid"] for x in _asana("GET", f"/projects/{ASANA_PROJECT_GID}/sections", token)
                        if x["name"].strip().lower().startswith("closed")), None)
     out = {"apply": apply, "closed": [], "errors": []}
-    for rid, sku, gid, deadline, pct, case_id, sas_id, short in rows:
+    for rid, sku, gid, deadline, pct, case_id, sas_id, short, reason in rows:
         f = fresh.get((rid, sku)) or {}
         why = retask = None
-        if pct == 100 and f.get("verdict") == "paid_half_unsellable":
+        if reason in ORDER_REASONS:
+            why = ("Closing this task: nothing to claim. This reimbursement was for a customer refund where the unit did "
+                   "not come back. Amazon pays these on the refund given to the customer minus its fees, not on our "
+                   "sourcing cost, so an invoice does not change the amount. Do not open a case or an SAS case.")
+        elif pct == 100 and f.get("verdict") == "paid_half_unsellable":
             why = ("Closing this task: nothing to claim. Amazon paid exactly half of the sourcing cost, which means it "
                    "graded this unit unsellable (customer damaged or defective). Amazon only re-evaluates units that "
                    "were reimbursed in sellable condition, so a case or an SAS case is declined. Do not open one.")
