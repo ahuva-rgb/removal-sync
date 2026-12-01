@@ -211,15 +211,32 @@ def run() -> dict:
                 cur.execute("GRANT SELECT ON weekly_reports TO ledger_reader")
         today = datetime.now(timezone.utc).astimezone(TZ).date()
         body = render(gather(conn), today)
+        try:   # Agent 1: warehouse losses never paid
+            with conn.cursor() as cur:
+                cur.execute("""SELECT verdict, count(*), coalesce(sum(unpaid_units), 0), coalesce(sum(value), 0)
+                               FROM warehouse_claims WHERE last_seen > now() - interval '2 days' GROUP BY 1""")
+                w = {v: (n, u, val) for v, n, u, val in cur.fetchall()}
+                cur.execute("""SELECT count(*) FROM warehouse_claims WHERE asana_task_gid IS NOT NULL AND closed_at IS NULL""")
+                open_tasks = cur.fetchone()[0]
+            c, new, late = w.get("claim", (0, 0, 0)), w.get("too_new", (0, 0, 0)), w.get("missed", (0, 0, 0))
+            body += ("\n\nWAREHOUSE LOSSES NEVER PAID (AGENT 1)\n"
+                     f"Claimable now: {c[1]} unit(s), ${float(c[2]):,.2f}. Open tasks for Calvin: {open_tasks}.\n"
+                     f"Too new to file (under 10 days): {new[1]} unit(s). Past the 60-day window: {late[1]} unit(s), ${float(late[2]):,.2f}.")
+        except Exception:
+            pass
         with conn.cursor() as cur:
             cur.execute("""INSERT INTO weekly_reports (day, body) VALUES (%s, %s)
                            ON CONFLICT (day) DO UPDATE SET body = EXCLUDED.body, made_at = now()""", (today, body))
             cur.execute("SELECT asana_task_gid FROM weekly_reports WHERE day = %s", (today,))
             already = cur.fetchone()[0]
+            # Cassie, Dec 1: do not wait for Monday when no report has gone out in the last 7 days
+            cur.execute("SELECT count(*) FROM weekly_reports WHERE asana_task_gid IS NOT NULL AND day > %s", (today - timedelta(days=7),))
+            recent = cur.fetchone()[0]
         out = {"day": str(today), "monday": today.weekday() == 0, "live": os.environ.get("WEEKLY_REPORT_LIVE") == "1",
                "chars": len(body)}
         token = os.environ.get("ASANA_TOKEN")
-        if not (out["monday"] and out["live"] and token and not already):
+        out["report_in_last_7_days"] = bool(recent)
+        if not ((out["monday"] or not recent) and out["live"] and token and not already):
             return out
         h = {"Authorization": f"Bearer {token}"}
         secs = requests.get(f"https://app.asana.com/api/1.0/projects/{BOARD}/sections", headers=h, timeout=60).json()["data"]

@@ -43,7 +43,8 @@ _run_lock = threading.Lock()
 
 
 def live() -> bool:
-    return os.environ.get("WAREHOUSE_AGENT_LIVE", "0") == "1"
+    # Cassie, Dec 1: live. WAREHOUSE_AGENT_LIVE=0 puts it back to preview.
+    return os.environ.get("WAREHOUSE_AGENT_LIVE", "1") == "1"
 
 
 def ensure_tables(conn):
