@@ -31,6 +31,8 @@ LOOKBACK_DAYS = 150
 LOSS_CODES = ("M", "5", "E", "H", "K", "U", "6")             # lost / unrecoverable / damaged by Amazon
 LOST_CODES = ("M", "5")
 HALF_STATUSES = ("CUSTOMER_DAMAGED", "DEFECTIVE")
+ALREADY_DAMAGED = ("WAREHOUSE_DAMAGED", "CARRIER_DAMAGED")   # Amazon reimburses these when the damage happens
+PRIOR_DAYS = 150
 SKIP = [s.strip().upper() for s in os.environ.get("WAREHOUSE_SKIP_SKU", "ROP").split(",") if s.strip()]
 MAX_TASKS = int(os.environ.get("WAREHOUSE_MAX_TASKS", "25"))
 BOARD = os.environ.get("WAREHOUSE_BOARD_GID", "1220620863326159")          # Reimbursements to File
@@ -67,8 +69,11 @@ def allocate(losses: list[dict], offsets: list[dict]) -> list[dict]:
 
     losses:  [{'reference_id', 'event_date', 'units'}]   units still not reconciled in Amazon's ledger
     offsets: [{'date', 'units', 'kind'}]                 found (not matched to a loss) or reimbursed afterwards
-    An offset only covers a loss dated on or before it; the oldest loss is covered first.
-    Returns the losses with 'unpaid_units' and 'covered_by'.
+    A reimbursement only covers a loss dated on or before it. Two kinds of offset cover a loss whatever the order:
+    - 'any_time': a found unit Amazon has not matched to any loss (extra units of the same item at the warehouse);
+    - 'only': an earlier reimbursement, for a unit written off from warehouse-damaged stock. Amazon pays for such a
+      unit on the day it damages it; the later write-off line is the same unit leaving the building.
+    The oldest loss is covered first. Returns the losses with 'unpaid_units' and 'covered_by'.
     """
     out = [dict(l, unpaid_units=int(l["units"]), covered_by=[]) for l in sorted(losses, key=lambda x: x["event_date"])]
     for off in sorted(offsets, key=lambda x: x["date"]):
@@ -76,7 +81,9 @@ def allocate(losses: list[dict], offsets: list[dict]) -> list[dict]:
         for l in out:
             if left <= 0:
                 break
-            if l["unpaid_units"] > 0 and l["event_date"] <= off["date"]:
+            if off.get("only") and l.get("disposition") not in off["only"]:
+                continue
+            if l["unpaid_units"] > 0 and (off.get("any_time") or off.get("only") or l["event_date"] <= off["date"]):
                 take = min(left, l["unpaid_units"])
                 l["unpaid_units"] -= take
                 left -= take
@@ -123,18 +130,26 @@ def gather(conn, today: date) -> list[dict]:
                              AND event_date >= %s GROUP BY 1, 2
                            HAVING sum(coalesce(unreconciled_quantity, 0)) > 0""", (fnskus, since))
             for f, d, n in cur.fetchall():
-                offsets.setdefault(f, []).append({"date": d, "units": int(n), "kind": "found"})
+                offsets.setdefault(f, []).append({"date": d, "units": int(n), "kind": "found", "any_time": True})
             # warehouse reimbursements paid afterwards (cash or replacement units), net of reversals
             cur.execute("""SELECT r.fnsku, r.approval_date, sum(r.quantity_reimbursed_total)
                            FROM fba_reimbursements r
                            WHERE r.fnsku = ANY(%s) AND r.approval_date >= %s
-                             AND r.reason IN ('Lost_Warehouse', 'Damaged_Warehouse')
+                             AND r.reason IN ('Lost_Warehouse', 'Damaged_Warehouse', 'Lost_Inbound', 'Damaged_Inbound')
                              AND NOT EXISTS (SELECT 1 FROM fba_reimbursements x
                                              WHERE x.original_reimbursement_id = r.reimbursement_id
                                                AND x.reason = 'Reimbursement_Reversal')
-                           GROUP BY 1, 2 HAVING sum(r.quantity_reimbursed_total) > 0""", (fnskus, since))
+                           GROUP BY 1, 2 HAVING sum(r.quantity_reimbursed_total) > 0""",
+                        (fnskus, since - timedelta(days=PRIOR_DAYS)))
+            first_loss = {}
+            for l in losses:
+                first_loss[l["fnsku"]] = min(first_loss.get(l["fnsku"], l["event_date"]), l["event_date"])
             for f, d, n in cur.fetchall():
-                offsets.setdefault(f, []).append({"date": d, "units": int(n), "kind": "reimbursed"})
+                if d >= first_loss[f]:
+                    offsets.setdefault(f, []).append({"date": d, "units": int(n), "kind": "reimbursed"})
+                else:   # paid before the write-off: covers only units written off from damaged stock
+                    offsets.setdefault(f, []).append({"date": d, "units": int(n), "kind": "reimbursed when damaged",
+                                                      "only": ALREADY_DAMAGED})
         cur.execute("""SELECT DISTINCT ON (upper(sku)) upper(sku), cost FROM sku_costs
                        WHERE upper(sku) = ANY(%s) ORDER BY upper(sku), valid_from DESC NULLS LAST""",
                     ([(l["sku"] or "").upper() for l in losses],))
