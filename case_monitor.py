@@ -358,6 +358,9 @@ def decide(t: dict, now: datetime) -> dict | None:
                     "why": f"Amazon has now approved the sourcing cost (${Decimal(t['approved_cost']):,.2f}). Open a NEW "
                            f"case for this reimbursement and enter the new Case ID."
                            + (f" The earlier case was {case_id}." if case_id else "")}
+        if t.get("has_invoice"):
+            return {"action": "sas_needed", "to": "sas_needed", "due": 1, "assign": True,
+                    "why": _cost_sas_text(t, "Amazon has not approved the sourcing cost we submitted")}
         return None
 
     if sec == "sas_needed":
@@ -380,12 +383,27 @@ def decide(t: dict, now: datetime) -> dict | None:
         return {"action": "sas_needed", "to": "sas_needed", "due": 1, "assign": True,
                 "why": f"{reason}, and Amazon has already approved our sourcing cost "
                        f"(${Decimal(t['approved_cost']):,.2f}). Open an SAS case and enter the SAS Case ID."}
+    if t.get("has_invoice"):
+        return {"action": "sas_needed", "to": "sas_needed", "due": 1, "assign": True, "why": _cost_sas_text(t, reason)}
     have = (f"Amazon's approved cost is ${Decimal(t['approved_cost']):,.2f}, below the "
             f"${Decimal(t['claim_cost']):,.2f} this task claims" if t.get("approved_cost") is not None
             else "Amazon has no approved sourcing cost from us for this FNSKU")
     return {"action": "fix_cost", "to": "fix_cost", "due": 1, "assign": True,
             "why": f"{reason}. {have}. Do NOT open an SAS case. Upload the sourcing cost with the attached invoice on "
                    "Manage Your Sourcing Cost. The agent moves this task back when Amazon approves the cost."}
+
+
+def _cost_sas_text(t: dict, reason: str) -> str:
+    """Cassie, Dec 1: the cost was not approved and the invoice shows it -> an SAS case to get the cost approved."""
+    cost = Decimal(t["claim_cost"])
+    on_file = (f"Amazon's value on file is ${Decimal(t['approved_cost']):,.2f}. " if t.get("approved_cost") is not None else "")
+    return (f"{reason}, and Amazon has not approved our sourcing cost (${cost:,.2f}). The invoice on this task shows that "
+            "cost, so open an SAS case to get the sourcing cost approved, and enter the SAS Case ID.\n\n"
+            "SAS case wording:\n"
+            f"We submitted a sourcing cost of ${cost:,.2f} for SKU {t.get('sku')} (FNSKU {t.get('fnsku')}) on Manage Your "
+            f"Sourcing Cost and it was not approved. {on_file}${cost:,.2f} is our actual purchase cost, and the invoice is "
+            f"attached. Please review the invoice and approve ${cost:,.2f} as the sourcing cost for this FNSKU. Once "
+            f"approved, please re-evaluate Reimbursement ID {t.get('reimbursement_id')} and reimburse the remaining amount.")
 
 
 # ------------------------------------------------------------------- run ---
@@ -431,10 +449,10 @@ def monitor(conn, token: str, fresh: dict, dry_run: bool, now: datetime | None =
 
     with conn.cursor() as cur:
         cur.execute("""SELECT reimbursement_id, sku, fnsku, pct, quantity, cost, correct_total, paid_total, asana_task_gid,
-                              submitted_at, sas_submitted_at, task_created_at
+                              submitted_at, sas_submitted_at, task_created_at, (invoice_attached_at IS NOT NULL)
                        FROM payment_claims WHERE asana_task_gid IS NOT NULL AND task_completed_at IS NULL""")
         cols = ["reimbursement_id", "sku", "fnsku", "pct", "quantity", "claim_cost", "correct_total", "paid_at_task",
-                "gid", "submitted_at", "sas_submitted_at", "task_created_at"]
+                "gid", "submitted_at", "sas_submitted_at", "task_created_at", "has_invoice"]
         claims = {r[8]: dict(zip(cols, r)) for r in cur.fetchall()}
         cur.execute("""SELECT message_id, fnsku, kind, received_at, used_for_task FROM case_emails
                        WHERE fnsku IS NOT NULL ORDER BY received_at""")
