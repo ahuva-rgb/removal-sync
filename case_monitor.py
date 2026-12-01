@@ -84,9 +84,12 @@ def ensure_tables(cur):
         if os.path.exists(path):
             with open(path, newline="") as f:
                 _store_costs(cur, list(csv.DictReader(f)), "seed file (export of 2026-11-23)")
+    cur.execute("""CREATE TABLE IF NOT EXISTS case_replies (
+                     message_id text PRIMARY KEY, case_id text, task_gid text, received_at timestamptz,
+                     sender text, subject text, body text, posted_at timestamptz, seen_at timestamptz DEFAULT now())""")
     cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'ledger_reader'")
     if cur.fetchone():
-        cur.execute("GRANT SELECT ON amazon_sourcing_costs, amazon_cost_files, case_emails TO ledger_reader")
+        cur.execute("GRANT SELECT ON amazon_sourcing_costs, amazon_cost_files, case_emails, case_replies TO ledger_reader")
 
 
 def _num(v):
@@ -286,6 +289,80 @@ def read_case_emails(conn) -> dict:
     return {"emails_found": len(ids), "new": new}
 
 
+_CUT = ("more ways to get help", "to help us continually improve", "were you satisfied with the support",
+        "please note: this e-mail was sent from a notification-only")
+
+
+def _clean(text: str, limit: int = 1800) -> str:
+    text = re.sub(r"&nbsp;|&#160;", " ", text)
+    text = re.sub(r"[ \t\r]+", " ", text)
+    text = re.sub(r"\s*\n\s*", "\n", text).strip()
+    low = text.lower()
+    for mark in _CUT:
+        i = low.find(mark)
+        if i > 200:
+            text, low = text[:i].strip(), low[:i]
+    return text[:limit] + (" ..." if len(text) > limit else "")
+
+
+def read_case_replies(conn, token: str, cases: list[tuple], apply: bool) -> dict:
+    """Cassie, Dec 1: watch every case, not only the re-evaluation notices. For each open task's Case ID and SAS Case ID,
+    look in the cases mailbox for Amazon's replies, keep them, and post each new one on the task as a comment.
+    cases: [(task_gid, case_id)]"""
+    out = {"cases_checked": 0, "cases_with_mail": 0, "new_replies": 0, "posted": 0, "errors": []}
+    try:
+        import google_mail
+        if not google_mail.is_connected(CASES_MAILBOX):
+            return {"mailbox": "not connected"}
+        try:   # is Amazon case mail reaching this inbox at all (other than the re-evaluation notices)?
+            out["other_amazon_mail_last_7_days"] = len(google_mail.search(
+                CASES_MAILBOX, 'from:amazon.com -subject:"Reimbursement Request Update" newer_than:7d', 50))
+        except Exception as exc:
+            out["errors"].append(f"count: {type(exc).__name__}"[:80])
+        with conn.cursor() as cur:
+            cur.execute("SELECT message_id FROM case_replies")
+            seen = {r[0] for r in cur.fetchall()}
+        for gid, case_id in cases:
+            if not case_id or not re.fullmatch(r"\d{9,13}", str(case_id).strip()):
+                continue
+            case_id = str(case_id).strip()
+            out["cases_checked"] += 1
+            try:
+                ids = google_mail.search(CASES_MAILBOX, f'"{case_id}" newer_than:90d', 10)
+            except Exception as exc:
+                out["errors"].append(f"{case_id}: {type(exc).__name__}"[:80])
+                continue
+            if ids:
+                out["cases_with_mail"] += 1
+            for mid in reversed(ids):          # oldest first, so comments read in order
+                if mid in seen:
+                    continue
+                m = google_mail._gmail(CASES_MAILBOX, f"/messages/{mid}", {"format": "full"})
+                heads = {h["name"].lower(): h["value"] for h in m.get("payload", {}).get("headers", [])}
+                body = _clean(_body_text(m.get("payload", {})) or m.get("snippet", ""))
+                when = datetime.fromtimestamp(int(m.get("internalDate", 0)) / 1000, timezone.utc)
+                posted = None
+                if apply and body and when >= datetime.now(timezone.utc) - timedelta(days=14):   # older mail is kept, not posted
+                    try:
+                        _asana("POST", f"/tasks/{gid}/stories", token, json={"data": {"text":
+                               f"Amazon's reply on case {case_id} ({when.astimezone(TZ):%b %-d, %-I:%M %p}), "
+                               f"from the cases inbox:\n\n{body}"}})
+                        posted = datetime.now(timezone.utc)
+                        out["posted"] += 1
+                    except Exception as exc:
+                        out["errors"].append(f"{case_id}: {type(exc).__name__}: {exc}"[:120])
+                with conn.cursor() as cur:
+                    cur.execute("""INSERT INTO case_replies (message_id, case_id, task_gid, received_at, sender, subject,
+                                     body, posted_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                                (mid, case_id, gid, when, heads.get("from", "")[:200], heads.get("subject", "")[:200],
+                                 body, posted))
+                seen.add(mid)
+                out["new_replies"] += 1
+    except Exception as exc:
+        out["errors"].append(f"{type(exc).__name__}: {exc}"[:160])
+    return out
+
+
 def _body_text(part: dict) -> str:
     out = []
     data = (part.get("body") or {}).get("data")
@@ -462,7 +539,7 @@ def monitor(conn, token: str, fresh: dict, dry_run: bool, now: datetime | None =
         "completed_since": "now",
         "opt_fields": "name,memberships.section.gid,memberships.project.gid,custom_fields.name,"
                       "custom_fields.text_value,custom_fields.display_value,custom_fields.enabled"})
-    actions, counts = [], {}
+    actions, counts, case_ids = [], {}, []
     for task in sorted(tasks, key=lambda x: x["gid"]):
         c = claims.get(task["gid"])
         if not c:
@@ -471,6 +548,7 @@ def monitor(conn, token: str, fresh: dict, dry_run: bool, now: datetime | None =
                         if (m.get("project") or {}).get("gid") == PROJECT and m.get("section")), None)
         case_gid, case_id = _field(task, "case id")
         sas_gid, sas_id = _field(task, "sas case")
+        case_ids += [(task["gid"], i) for i in (case_id, sas_id) if i]
         f = fresh.get((c["reimbursement_id"], c["sku"]))
         mine = [e for e in emails if e["fnsku"] == c["fnsku"] and e["used"] in (None, task["gid"])]
         declined = next((e for e in reversed(mine) if e["kind"] == "declined"), None)
@@ -505,6 +583,7 @@ def monitor(conn, token: str, fresh: dict, dry_run: bool, now: datetime | None =
             _apply(conn, token, secs, task["gid"], c, d, case_id, sas_id, case_gid, declined, now)
         except Exception as exc:
             actions[-1]["error"] = f"{type(exc).__name__}: {exc}"
+    out["case_replies"] = read_case_replies(conn, token, case_ids, apply)
     out.update(actions=actions, counts=counts, tasks_watched=len(claims))
     return out
 
