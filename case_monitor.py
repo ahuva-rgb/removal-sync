@@ -294,13 +294,13 @@ _CUT = ("more ways to get help", "to help us continually improve", "were you sat
 
 
 def _clean(text: str, limit: int = 1800) -> str:
-    text = re.sub(r"&nbsp;|&#160;", " ", text)
+    text = re.sub(r"&nbsp;|&#160;|\xa0", " ", text)
     text = re.sub(r"[ \t\r]+", " ", text)
     text = re.sub(r"\s*\n\s*", "\n", text).strip()
     low = text.lower()
     for mark in _CUT:
         i = low.find(mark)
-        if i > 200:
+        if i > 40:
             text, low = text[:i].strip(), low[:i]
     return text[:limit] + (" ..." if len(text) > limit else "")
 
@@ -319,6 +319,9 @@ def read_case_replies(conn, token: str, cases: list[tuple], apply: bool) -> dict
                 CASES_MAILBOX, 'from:amazon.com -subject:"Reimbursement Request Update" newer_than:7d', 50))
         except Exception as exc:
             out["errors"].append(f"count: {type(exc).__name__}"[:80])
+        fixed = _repair_junk_replies(conn, token, apply)
+        if fixed:
+            out["junk_comments_removed"] = fixed
         with conn.cursor() as cur:
             cur.execute("SELECT message_id FROM case_replies")
             seen = {r[0] for r in cur.fetchall()}
@@ -363,17 +366,50 @@ def read_case_replies(conn, token: str, cases: list[tuple], apply: bool) -> dict
     return out
 
 
+def _html_to_text(html: str) -> str:
+    """Readable text from an HTML email: no style sheets, scripts, comments or tags."""
+    import html as _html
+    html = re.sub(r"(?is)<(style|script|head|title)\b.*?</\1\s*>", " ", html)
+    html = re.sub(r"(?s)<!--.*?-->", " ", html)
+    html = re.sub(r"(?i)<br\s*/?>|</p\s*>|</div\s*>|</tr\s*>|</li\s*>", "\n", html)
+    return _html.unescape(re.sub(r"<[^>]+>", " ", html))
+
+
 def _body_text(part: dict) -> str:
     out = []
     data = (part.get("body") or {}).get("data")
     if data and part.get("mimeType", "").startswith("text/"):
         try:
-            out.append(re.sub(r"<[^>]+>", " ", base64.urlsafe_b64decode(data.encode()).decode("utf-8", "replace")))
+            raw = base64.urlsafe_b64decode(data.encode()).decode("utf-8", "replace")
+            out.append(_html_to_text(raw) if "html" in part.get("mimeType", "") or "<html" in raw[:2000].lower() else raw)
         except Exception:
             pass
     for p in part.get("parts", []) or []:
         out.append(_body_text(p))
     return " ".join(out)
+
+
+def _repair_junk_replies(conn, token: str, apply: bool) -> int:
+    """One-time clean-up: the first run posted replies with the email's style sheet in them. Delete those comments,
+    forget the stored text, and let the normal pass read and post them again properly."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT DISTINCT task_gid FROM case_replies WHERE body LIKE '%%@font-face%%'")
+        gids = [r[0] for r in cur.fetchall()]
+    if not gids or not apply:
+        return 0
+    removed = 0
+    for gid in gids:
+        try:
+            for st in _asana_all(f"/tasks/{gid}/stories", token, {"opt_fields": "text,resource_subtype"}):
+                if st.get("resource_subtype") == "comment_added" and (st.get("text") or "").startswith("Amazon's reply on case") \
+                        and "@font-face" in st["text"]:
+                    _asana("DELETE", f"/stories/{st['gid']}", token)
+                    removed += 1
+        except Exception:
+            continue
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM case_replies WHERE body LIKE '%%@font-face%%'")
+    return removed
 
 
 # -------------------------------------------------------------- decision ---
