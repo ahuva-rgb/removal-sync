@@ -997,10 +997,11 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
             if c["verdict"] == "claim" and c["reimbursement_id"] in filed:
                 c["verdict"] = "filed_by_hand"
             if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked:
-                # Amazon does not re-pay a reimbursement issued before it approved our cost: no new task for those.
-                ok = case_monitor.seller_approved(am_costs, c["fnsku"])
+                # Amazon does not re-pay a reimbursement issued before it approved our cost. Skip the task only when
+                # that is certain: Amazon's file shows our cost was approved on a date after this reimbursement.
+                # No approved cost, or no readable date: not certain, so the task is created as before.
                 on = cost_approved_on.get(c["fnsku"])
-                if ok is None or ok < c["cost"] - Decimal("0.02") or not on or on > str(c["approval_date"]):
+                if on and c.get("approval_date") and on > str(c["approval_date"]):
                     c["verdict"] = "paid_before_cost_approved"
             if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked \
                     and (c["deadline"] - today).days < MIN_DAYS_LEFT:
