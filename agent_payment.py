@@ -686,8 +686,10 @@ def sku_numbers(sku: str) -> list[str]:
     return re.findall(r"(?<!\d)\d{9,14}(?!\d)", sku or "")
 
 
-def attach_invoices(conn, token: str, upc_ids: dict | None = None, limit: int = 120, sections: dict | None = None) -> dict:
+def attach_invoices(conn, token: str, upc_ids: dict | None = None, limit: int = 120, sections: dict | None = None,
+                    table: str = "payment_claims") -> dict:
     """Put the supplier invoice PDF, with this item's UPC highlighted, on every open task that lacks one."""
+    assert table in ("payment_claims", "cost_update_tasks")
     import invoice_pdf
     out = {"attached": 0, "not_highlighted": 0, "not_found": 0, "errors": 0}
     try:
@@ -695,7 +697,7 @@ def attach_invoices(conn, token: str, upc_ids: dict | None = None, limit: int = 
     except Exception:
         needs = None
     with conn.cursor() as cur:
-        cur.execute("""SELECT reimbursement_id, sku, asana_task_gid, cost, pct FROM payment_claims
+        cur.execute(f"""SELECT reimbursement_id, sku, asana_task_gid, cost, pct FROM {table}
                        WHERE asana_task_gid IS NOT NULL AND task_completed_at IS NULL
                          AND invoice_attached_at IS NULL AND invoice_attach_tries < 30
                        ORDER BY invoice_attach_tries, deadline LIMIT %s""", (limit,))
@@ -787,11 +789,60 @@ def attach_invoices(conn, token: str, upc_ids: dict | None = None, limit: int = 
             note = f"{type(exc).__name__}: {exc}"[:300]
             out["errors"] += 1
         with conn.cursor() as cur:
-            cur.execute("""UPDATE payment_claims SET invoice_attach_note=%s, invoice_attach_tries=invoice_attach_tries+1,
+            cur.execute(f"""UPDATE {table} SET invoice_attach_note=%s, invoice_attach_tries=invoice_attach_tries+1,
                                   invoice_attached_at = CASE WHEN %s THEN now() ELSE NULL END,
                                   upc = coalesce(upc, %s)
                            WHERE reimbursement_id=%s AND sku=%s""",
                         (note, done, inv.get("upc"), rid, sku))
+    return out
+
+
+COST_TASK_SECTIONS = ("updated sourcing cost: invoice needed", "updated sourcing cost: denied")
+
+
+def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
+    """Tasks in the two "Updated sourcing cost" sections get the same highlighted supplier invoice a 50% task gets.
+
+    A task is read from its name: "<what to do> | <SKU> | <FNSKU> | our cost $<cost>".
+    """
+    with conn.cursor() as cur:
+        cur.execute("""CREATE TABLE IF NOT EXISTS cost_update_tasks (
+                           asana_task_gid text PRIMARY KEY, reimbursement_id text NOT NULL, sku text NOT NULL,
+                           cost numeric(12,2) NOT NULL, pct int NOT NULL DEFAULT 50, deadline date,
+                           task_completed_at timestamptz, invoice_attached_at timestamptz, invoice_attach_note text,
+                           invoice_attach_tries int NOT NULL DEFAULT 0, upc text, created_at timestamptz DEFAULT now())""")
+        try:
+            cur.execute("GRANT SELECT ON cost_update_tasks TO ledger_reader")
+        except Exception:
+            pass
+    found = 0
+    for sec in _asana("GET", f"/projects/{ASANA_PROJECT_GID}/sections", token):
+        if sec["name"].strip().lower() not in COST_TASK_SECTIONS:
+            continue
+        for t in _asana("GET", f"/sections/{sec['gid']}/tasks", token,
+                        params={"opt_fields": "name,completed", "limit": 100}):
+            parts = [x.strip() for x in (t.get("name") or "").split(" | ")]
+            m = re.search(r"\$([\d,]+\.\d\d)", parts[-1]) if len(parts) >= 4 else None
+            if not m or t.get("completed"):
+                continue
+            found += 1
+            with conn.cursor() as cur:
+                cur.execute("""INSERT INTO cost_update_tasks (asana_task_gid, reimbursement_id, sku, cost)
+                               VALUES (%s,%s,%s,%s) ON CONFLICT (asana_task_gid) DO NOTHING""",
+                            (t["gid"], parts[2], parts[1], Decimal(m.group(1).replace(",", ""))))
+    out = attach_invoices(conn, token, None, limit=limit, sections=None, table="cost_update_tasks")
+    out["tasks_in_sections"] = found
+    with conn.cursor() as cur:      # say so once on the task when no invoice could be found
+        cur.execute("""SELECT asana_task_gid, invoice_attach_note FROM cost_update_tasks
+                       WHERE invoice_attached_at IS NULL AND invoice_attach_tries = 1""")
+        missing = cur.fetchall()
+    for gid, note in missing:
+        try:
+            _asana("POST", f"/tasks/{gid}/stories", token, json={"data": {"text":
+                   "No invoice PDF could be found automatically for this item (" + (note or "not found") + "). "
+                   "Find the supplier invoice and attach it here before uploading it to Amazon."}})
+        except Exception:
+            pass
     return out
 
 
@@ -982,6 +1033,11 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
                 summary["invoices"] = attach_invoices(conn, token, upc_ids, sections=sections)
             except Exception as exc:
                 summary["invoices_error"] = f"{type(exc).__name__}: {exc}"
+            try:
+                _set_step("sourcing cost update tasks: attaching invoices")
+                summary["cost_task_invoices"] = attach_cost_task_invoices(conn, token)
+            except Exception as exc:
+                summary["cost_task_invoices_error"] = f"{type(exc).__name__}: {exc}"
         if token:
             _set_step("case monitor: checking payments and Amazon's replies")
             try:
