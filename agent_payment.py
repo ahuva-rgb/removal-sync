@@ -976,7 +976,17 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
                 summary["sourcing_cost_export"] = case_monitor.prepare(conn, token, dry_run)
             except Exception as exc:
                 summary["sourcing_cost_export_error"] = f"{type(exc).__name__}: {exc}"
+        if token and not dry_run:
+            _set_step("weekly sourcing cost check")
+            try:
+                import cost_check
+                summary["cost_check"] = cost_check.process(conn, token)
+            except Exception as exc:
+                summary["cost_check_error"] = f"{type(exc).__name__}: {exc}"
         am_costs = case_monitor.amazon_costs(conn)
+        with conn.cursor() as cur:      # when Amazon approved our cost, per FNSKU (text timestamp from its export)
+            cur.execute("SELECT fnsku, left(updated_at, 10) FROM amazon_sourcing_costs WHERE source = 'SELLER'")
+            cost_approved_on = {f: d for f, d in cur.fetchall() if d and re.match(r"\d{4}-\d\d-\d\d$", d)}
 
         counts, to_task, held, held_short, fresh = {}, [], {}, Decimal("0"), {}
         for g in groups:
@@ -986,6 +996,12 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
             fresh[(c["reimbursement_id"], c["sku"])] = c
             if c["verdict"] == "claim" and c["reimbursement_id"] in filed:
                 c["verdict"] = "filed_by_hand"
+            if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked:
+                # Amazon does not re-pay a reimbursement issued before it approved our cost: no new task for those.
+                ok = case_monitor.seller_approved(am_costs, c["fnsku"])
+                on = cost_approved_on.get(c["fnsku"])
+                if ok is None or ok < c["cost"] - Decimal("0.02") or not on or on > str(c["approval_date"]):
+                    c["verdict"] = "paid_before_cost_approved"
             if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked \
                     and (c["deadline"] - today).days < MIN_DAYS_LEFT:
                 c["verdict"] = "too_late"       # Amazon declines anything filed after day 60; not enough time left

@@ -38,7 +38,8 @@ TZ = ZoneInfo("America/New_York")
 QUIET_DAYS = int(os.environ.get("CASE_MONITOR_QUIET_DAYS", "5"))        # no payment, no reply -> treat as not paid
 SAS_QUIET_DAYS = int(os.environ.get("CASE_MONITOR_SAS_QUIET_DAYS", "7"))
 PAID_TOLERANCE = Decimal("1.00")                                         # per unit, same as the payment agent
-EXPORT_DAYS = (0, 3)                                                     # Monday, Thursday
+EXPORT_DAYS = (0,)                                                       # Monday
+EXPORT_ASSIGNEE = os.environ.get("COST_CHECK_OWNER_GID", "1154119528189964")   # Gitty Polter owns the weekly cost check
 
 SEC = {  # key -> (how to recognise the section by name, name to create if it is missing)
     "to_file_100": ("to file: 100", None),
@@ -221,28 +222,31 @@ def refresh_costs_from_asana(conn, token: str, secs: dict) -> dict:
 
 
 def ensure_export_task(token: str, secs: dict, now: datetime | None = None) -> str | None:
-    """On Monday and Thursday, make sure Azel has a task to upload the export."""
+    """On Monday, make sure Gitty has a task to upload the export (the start of the weekly cost check)."""
     now = (now or datetime.now(timezone.utc)).astimezone(TZ)
     if now.weekday() not in EXPORT_DAYS or not secs.get("export"):
         return None
     name = f"Upload Amazon sourcing cost export ({now:%a %b %-d})"
     week_ago = (now - timedelta(days=3)).astimezone(timezone.utc).isoformat()
     for t in _asana_all(f"/sections/{secs['export']}/tasks", token, {"opt_fields": "name,created_at,due_on"}):
+        if not t["name"].lower().startswith("upload amazon sourcing cost export"):
+            continue                              # other tasks live in this section too (the weekly "Submit" task)
         if t["name"] == name or t.get("due_on") == str(now.date()) or \
                 (t.get("created_at", "") > week_ago and now.strftime("%b %-d") in t["name"]):
             return None
     data = {"name": name, "projects": [PROJECT], "due_on": str(now.date()),
             "memberships": [{"project": PROJECT, "section": secs["export"]}],
-            "notes": "Twice a week, Monday and Thursday.\n\n"
+            "notes": "Once a week, on Monday. This starts the weekly sourcing cost check.\n\n"
                      "1. In Seller Central, open Manage Your Sourcing Cost.\n"
                      "2. Download the full export (the Excel file with the columns Asin, Fnsku, Amazon Estimated Cost, "
                      "Latest Approved Cost, Source of Latest Approved Cost).\n"
                      "3. Attach the file to this task. Do not rename or edit it.\n"
                      "4. Mark the task complete.\n\n"
-                     "The reimbursement agent reads this file to see which sourcing costs Amazon has approved. That "
-                     "decides whether an unpaid case needs a sourcing cost update or an SAS case."}
-    if ASSIGNEE and ASSIGNEE.lower() != "none":
-        data["assignee"] = ASSIGNEE
+                     "What happens next: on the next morning's run the agent compares Amazon's costs with Notion and "
+                     "creates the task \"Submit sourcing cost file to Amazon\" for you with the file to upload. Any "
+                     "item with stock and no cost in Notion shows up as a subtask on THIS task for Christian."}
+    if EXPORT_ASSIGNEE and EXPORT_ASSIGNEE.lower() != "none":
+        data["assignee"] = EXPORT_ASSIGNEE
     return _asana("POST", "/tasks", token, json={"data": data})["data"]["gid"]
 
 
