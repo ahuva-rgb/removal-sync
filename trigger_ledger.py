@@ -61,6 +61,12 @@ try:   # Agent 1: warehouse losses never paid. Preview only until WAREHOUSE_AGEN
 except requests.RequestException as exc:
     print("warehouse agent: request failed:", exc)
 
+try:   # fee check: preview only, does its work once a week and creates no tasks
+    r = requests.post(f"{url}/agents/fees/run", headers=headers, timeout=120)
+    print("fee check:", r.status_code, r.text)
+except requests.RequestException as exc:
+    print("fee check: request failed:", exc)
+
 try:   # the Monday report: saves a preview every day, creates the task on Mondays when it is switched on
     r = requests.post(f"{url}/agents/report/run", headers=headers, timeout=120)
     print("weekly report:", r.status_code, r.text)
