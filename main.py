@@ -319,6 +319,12 @@ except Exception as _weekly_report_exc:  # pragma: no cover
     print(f"weekly report not mounted: {type(_weekly_report_exc).__name__}: {_weekly_report_exc}")
 
 try:
+    from agent_fees import router as agent_fees_router
+    app.include_router(agent_fees_router)
+except Exception as _agent_fees_exc:  # pragma: no cover
+    print(f"fee check not mounted: {type(_agent_fees_exc).__name__}: {_agent_fees_exc}")
+
+try:
     from agent_warehouse import router as agent_warehouse_router
     app.include_router(agent_warehouse_router)
 except Exception as _agent_warehouse_exc:  # pragma: no cover
