@@ -310,10 +310,14 @@ def find_invoice(upc_page_id: str, cost: Decimal) -> dict:
         if net is not None and net < 0:
             continue                 # a credit line (return), never proof of cost
         price = Decimal(str(price)).quantize(Decimal("0.01"))
-        cands.append((price == cost, li.get("created_time", ""), price, inv_ids[0]))
+        # Cassie, Dec 9: the cost stays the Notion cost. Prefer an invoice whose line shows that price with no
+        # discount; if there is none, a discounted one is still attached (Amazon sometimes accepts it).
+        no_discount = not ((p.get("Discount") or {}).get("number") or 0)
+        cands.append((price == cost and no_discount, price == cost, no_discount, li.get("created_time", ""),
+                      price, inv_ids[0]))
     cands.sort(reverse=True)
     inv = None
-    for _, _, price, inv_id in cands[:8]:      # the best line that sits on a purchase invoice, not a credit memo
+    for *_, price, inv_id in cands[:8]:      # the best line that sits on a purchase invoice, not a credit memo
         page = _notion("GET", f"/pages/{inv_id}")
         pp = page["properties"]
         doc_type = ((pp.get("Document Type") or {}).get("select") or {}).get("name") or ""
