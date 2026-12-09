@@ -45,6 +45,18 @@ def highlight(data: bytes, upc: str, price=None) -> tuple[bytes, int]:
         return (doc.tobytes() if hits else data), hits
 
 
+_CREDIT = re.compile(r"\b(credit\s*memo|returns?\s*credit|credit\s*note)\b", re.I)
+
+
+def is_credit(text: str) -> bool:
+    """A credit memo / returns credit is never proof of cost for Amazon: only a purchase invoice is."""
+    return bool(_CREDIT.search(text or ""))
+
+
+class CreditMemoOnly(LookupError):
+    """The only document found for this item is a credit memo."""
+
+
 def _is_pdf(data: bytes) -> bool:
     return data[:5] == b"%PDF-"
 
@@ -57,6 +69,8 @@ def _pick(pdfs: list[tuple[str, bytes]], invoice_number: str, upc: str):
             text = pdf_text(data)
         except Exception:
             text = ""
+        if is_credit(text):
+            continue
         score = (2 if upc and upc in text else 0) + (1 if invoice_number and invoice_number in text else 0) \
                 + (0.5 if invoice_number and invoice_number in name else 0)
         scored.append((score, name, data))
@@ -83,8 +97,17 @@ def fetch(invoice_number: str, upc: str, notion_file_url: str | None = None, ema
         try:
             r = requests.get(notion_file_url, timeout=60)
             if r.ok and _is_pdf(r.content) and len(r.content) <= MAX_PDF_BYTES:
+                try:
+                    credit = is_credit(pdf_text(r.content))
+                except Exception:
+                    credit = False
+                if credit:
+                    raise CreditMemoOnly(f"the document on Notion for {invoice_number} is a credit memo, not a "
+                                         "purchase invoice")
                 return f"{invoice_number}.pdf", r.content, "Notion"
             reasons.append("the file on the Notion invoice page is not a readable PDF")
+        except CreditMemoOnly:
+            raise
         except Exception as exc:
             reasons.append(f"Notion file download failed ({type(exc).__name__})")
     if not google_mail.is_connected(INVOICE_MAILBOX):
@@ -133,7 +156,8 @@ def fetch_by_upc(upc: str):
                 continue
             try:
                 data = google_mail.attachment(INVOICE_MAILBOX, mid, a["attachment_id"])
-                if _is_pdf(data) and len(data) <= MAX_PDF_BYTES and _shows(pdf_text(data), upc):
+                if _is_pdf(data) and len(data) <= MAX_PDF_BYTES and _shows(pdf_text(data), upc) \
+                        and not is_credit(pdf_text(data)):
                     return a["filename"], data, f"a search of {INVOICE_MAILBOX} for the UPC"
             except Exception:
                 continue

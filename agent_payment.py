@@ -306,13 +306,24 @@ def find_invoice(upc_page_id: str, cost: Decimal) -> dict:
         price = (p.get("Gross Cost Price") or {}).get("number")
         if not inv_ids or price is None:
             continue
+        net = (p.get("Net Amount") or {}).get("number")
+        if net is not None and net < 0:
+            continue                 # a credit line (return), never proof of cost
         price = Decimal(str(price)).quantize(Decimal("0.01"))
         cands.append((price == cost, li.get("created_time", ""), price, inv_ids[0]))
-    if not cands:
-        return {"upc": upc}          # no invoice line in Notion: the mailbox can still be searched by UPC
     cands.sort(reverse=True)
-    _, _, price, inv_id = cands[0]
-    inv = _notion("GET", f"/pages/{inv_id}")
+    inv = None
+    for _, _, price, inv_id in cands[:8]:      # the best line that sits on a purchase invoice, not a credit memo
+        page = _notion("GET", f"/pages/{inv_id}")
+        pp = page["properties"]
+        doc_type = ((pp.get("Document Type") or {}).get("select") or {}).get("name") or ""
+        total = (pp.get("Total Invoice Charge") or {}).get("number")
+        if "credit" in doc_type.lower() or (total is not None and total < 0):
+            continue
+        inv = page
+        break
+    if inv is None:
+        return {"upc": upc}          # no purchase invoice line in Notion: the mailbox can still be searched by UPC
     ip = inv["properties"]
     files = (ip.get("Invoice") or {}).get("files") or []
     file_url = next((f.get("file", {}).get("url") or f.get("external", {}).get("url") for f in files), None)
