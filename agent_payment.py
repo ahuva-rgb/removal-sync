@@ -843,6 +843,42 @@ def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
                             (t["gid"], parts[2], parts[1], Decimal(m.group(1).replace(",", ""))))
     out = attach_invoices(conn, token, None, limit=limit, sections=None, table="cost_update_tasks")
     out["tasks_in_sections"] = found
+    # Once Azel moves one of these to "Submitted" (or "SAS case submitted"), she has to check it herself:
+    # set the due date 2 days out, once, so it comes back to her.
+    with conn.cursor() as cur:
+        cur.execute("ALTER TABLE cost_update_tasks ADD COLUMN IF NOT EXISTS check_due_set_at timestamptz")
+        cur.execute("""SELECT asana_task_gid FROM cost_update_tasks
+                       WHERE check_due_set_at IS NULL AND created_at > now() - interval '45 days'""")
+        waiting = [r[0] for r in cur.fetchall()]
+    check_on = (datetime.now(timezone.utc).astimezone(BUSINESS_TZ).date() + timedelta(days=2))
+    while check_on.weekday() >= 5:
+        check_on += timedelta(days=1)
+    bumped = 0
+    for gid in waiting:
+        try:
+            t = _asana("GET", f"/tasks/{gid}", token, params={"opt_fields": "completed,memberships.section.name"})
+        except Exception:
+            continue
+        names = [((m.get("section") or {}).get("name") or "").strip().lower() for m in t.get("memberships", [])]
+        if t.get("completed"):
+            done_at = True
+        elif any(n.startswith("submitted") or n.startswith("sas case submitted") for n in names):
+            try:
+                _asana("PUT", f"/tasks/{gid}", token, json={"data": {"due_on": str(check_on)}})
+                _asana("POST", f"/tasks/{gid}/stories", token, json={"data": {"text":
+                       f"Check on this on {check_on:%a %b %-d}: open Manage Your Sourcing Cost (or the case) and see "
+                       "whether Amazon approved the cost. Approved = complete this task. Denied = move it to "
+                       "'Updated sourcing cost: denied'. The agent does not watch these, so this check is yours."}})
+                bumped += 1
+                done_at = True
+            except Exception:
+                done_at = False
+        else:
+            done_at = False
+        if done_at:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE cost_update_tasks SET check_due_set_at=now() WHERE asana_task_gid=%s", (gid,))
+    out["check_dates_set"] = bumped
     with conn.cursor() as cur:      # say so once on the task when no invoice could be found
         cur.execute("""SELECT asana_task_gid, invoice_attach_note FROM cost_update_tasks
                        WHERE invoice_attached_at IS NULL AND invoice_attach_tries = 1""")
