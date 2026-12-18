@@ -249,7 +249,8 @@ def _start_week(conn, token, secs, task, att, inv, by_fnsku, by_sku) -> dict:
              "The next morning the agent turns those two lists into tasks for Azel with the invoice attached.")
     ft = _a("POST", "/tasks", token, json={"data": {
         "name": f"Submit sourcing cost file to Amazon ({today:%a %b %-d})", "projects": [cm.PROJECT],
-        "memberships": [{"project": cm.PROJECT, "section": secs["export"]}], "assignee": OWNER,
+        "memberships": [{"project": cm.PROJECT, "section": secs["export"]}],
+        "assignee": (task.get("assignee") or {}).get("gid") or OWNER,      # whoever did the export gets the next step
         "due_on": str(today + timedelta(days=1 if has_missing else 0)), "notes": notes}})["gid"]
     _attach(token, ft, f"Amazon-sourcing-cost-upload-{today}.{b['ext']}", b["data"])
     made = 0
@@ -408,9 +409,9 @@ def process(conn, token: str) -> dict:
         known = {r[0] for r in cur.fetchall()}
     out = {"started": [], "updated": [], "lists": [], "errors": []}
     # 1. a completed export task with a readable file that has not been handled yet
-    for t in cm._asana_all(f"/sections/{secs['export']}/tasks", token, {"opt_fields": "name,completed,created_at"}):
+    for t in cm._asana_all(f"/sections/{secs['export']}/tasks", token, {"opt_fields": "name,completed,created_at,assignee.gid"}):
         if t["gid"] in known or not t.get("completed") or t.get("created_at", "")[:10] < START \
-                or not t["name"].lower().startswith("upload amazon sourcing cost export"):
+                or "upload amazon sourcing cost export" not in t["name"].lower():   # may be renamed "URGENT - ..."
             continue
         with conn.cursor() as cur:
             cur.execute("""SELECT attachment_gid FROM amazon_cost_files WHERE task_gid=%s AND rows > 0

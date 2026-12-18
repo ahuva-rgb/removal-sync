@@ -161,19 +161,7 @@ def render(d: dict, today) -> str:
             L.append(f"- Moved by the agent ({state.replace('_', ' ')}): {n}")
         L.append("")
 
-    L.append("3. REFUNDS NOT RETURNED AND NOT REIMBURSED (Calvin's weekly case)")
-    if not err("refunds"):
-        r = d["refunds"]
-        L.append(f"- Came off the list this week (unit returned or Amazon paid): {r['settled']}")
-        L.append(f"- Already sent to Calvin on a weekly task: {r['on_task']} order(s)")
-        if r["waiting"]:
-            L.append(f"- Full refunds 75+ days old, still open: {len(r['waiting'])}, {_money(sum(x[3] for x in r['waiting']))}")
-            L.extend(f"    {o} | {sku} | refunded {dt:%b %-d} | {_money(amt)}" for o, sku, dt, amt in r["waiting"])
-        else:
-            L.append("- Nothing open.")
-        L.append("")
-
-    L.append("4. REIMBURSEMENTS AMAZON TOOK BACK (last 14 days, no tasks are created for these)")
+    L.append("3. REIMBURSEMENTS AMAZON TOOK BACK (last 14 days, no tasks are created for these)")
     if not err("reversals"):
         v = d["reversals"]
         L.append(f"- Reversals: {v['count']}, {_money(v['amount'])} taken back")
@@ -185,7 +173,7 @@ def render(d: dict, today) -> str:
             L.append("- All explained: the unit was returned, found, or received on another shipment.")
         L.append("")
 
-    L.append("5. ARE THE AGENTS RUNNING")
+    L.append("4. ARE THE AGENTS RUNNING")
     if not err("health"):
         h = d["health"]
         for label, key in (("Reimbursement check", "payments"), ("Shipments", "shipments"), ("Refunds", "refunds"),
@@ -196,7 +184,7 @@ def render(d: dict, today) -> str:
         L.append(f"- Amazon emails read from the cases inbox this week: {h['case_emails']}")
         if h["cost_file"]:
             age = (datetime.now(timezone.utc) - h["cost_file"]).days
-            L.append(f"- Sourcing cost export last loaded {age} day(s) ago" + (" (LATE: Azel uploads it Monday and Thursday)" if age > 5 else ""))
+            L.append(f"- Sourcing cost export last loaded {age} day(s) ago" + (" (LATE: it is uploaded every Monday)" if age > 5 else ""))
     return "\n".join(L)
 
 

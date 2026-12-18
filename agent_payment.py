@@ -897,6 +897,42 @@ def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
     return out
 
 
+def set_submitted_check_dates(conn, token: str) -> dict:
+    """Every task that newly appears in "Submitted: check in 2 days" gets its due date moved 2 working days out,
+    whatever kind of task it is and whoever moved it. Done once per task."""
+    with conn.cursor() as cur:
+        cur.execute("""CREATE TABLE IF NOT EXISTS submitted_seen (
+                           task_gid text PRIMARY KEY, first_seen timestamptz NOT NULL DEFAULT now(), due_set date)""")
+        cur.execute("SELECT task_gid FROM submitted_seen")
+        seen = {r[0] for r in cur.fetchall()}
+    first_run = not seen
+    check_on = datetime.now(timezone.utc).astimezone(BUSINESS_TZ).date() + timedelta(days=2)
+    while check_on.weekday() >= 5:
+        check_on += timedelta(days=1)
+    out = {"new_in_submitted": 0, "due_dates_set": 0, "errors": 0}
+    for sec in _asana("GET", f"/projects/{ASANA_PROJECT_GID}/sections", token):
+        if not sec["name"].strip().lower().startswith("submitted"):
+            continue
+        for t in _asana("GET", f"/sections/{sec['gid']}/tasks", token,
+                        params={"opt_fields": "completed,due_on", "limit": 100}):
+            if t["gid"] in seen or t.get("completed"):
+                continue
+            out["new_in_submitted"] += 1
+            due = None
+            if not first_run and (t.get("due_on") or "") < str(check_on):     # never pull a later date earlier
+                try:
+                    _asana("PUT", f"/tasks/{t['gid']}", token, json={"data": {"due_on": str(check_on)}})
+                    due = check_on
+                    out["due_dates_set"] += 1
+                except Exception:
+                    out["errors"] += 1
+                    continue
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO submitted_seen (task_gid, due_set) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+                            (t["gid"], due))
+    return out
+
+
 # --------------------------------------------------------------------- run ---
 
 CLAIM_COLS = ["reimbursement_id", "sku", "approval_date", "deadline", "reason", "fnsku", "asin", "quantity",
@@ -1101,6 +1137,11 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
                 summary["invoices"] = attach_invoices(conn, token, upc_ids, sections=sections)
             except Exception as exc:
                 summary["invoices_error"] = f"{type(exc).__name__}: {exc}"
+            try:
+                _set_step("Submitted section: setting check dates")
+                summary["submitted_check_dates"] = set_submitted_check_dates(conn, token)
+            except Exception as exc:
+                summary["submitted_check_dates_error"] = f"{type(exc).__name__}: {exc}"
             try:
                 _set_step("sourcing cost update tasks: attaching invoices")
                 summary["cost_task_invoices"] = attach_cost_task_invoices(conn, token)

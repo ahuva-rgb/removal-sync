@@ -229,7 +229,7 @@ def ensure_export_task(token: str, secs: dict, now: datetime | None = None) -> s
     name = f"Upload Amazon sourcing cost export ({now:%a %b %-d})"
     week_ago = (now - timedelta(days=3)).astimezone(timezone.utc).isoformat()
     for t in _asana_all(f"/sections/{secs['export']}/tasks", token, {"opt_fields": "name,created_at,due_on"}):
-        if not t["name"].lower().startswith("upload amazon sourcing cost export"):
+        if "upload amazon sourcing cost export" not in t["name"].lower():
             continue                              # other tasks live in this section too (the weekly "Submit" task)
         if t["name"] == name or t.get("due_on") == str(now.date()) or \
                 (t.get("created_at", "") > week_ago and now.strftime("%b %-d") in t["name"]):
