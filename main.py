@@ -484,6 +484,7 @@ def preview(days: int = Query(30, ge=1, le=540), force_new: bool = Query(False))
 def sync(days: int = Query(30, ge=1, le=540)):
     if not NOTION_TOKEN:
         raise HTTPException(500, "Missing env var: NOTION_TOKEN")
+    days = max(days, 30)   # Amazon adds boxes to the report late: a shorter window skips them for good
     rows, window = pull_report_rows(days)  # reuses recent DONE report when available
 
     db_id = ensure_database()
