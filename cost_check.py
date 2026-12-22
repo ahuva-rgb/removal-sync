@@ -10,8 +10,9 @@ cost has to be right before the loss. Once a week:
      (the same export with "Seller New Cost" filled in where Notion is higher).
   3. Every FNSKU with units at FBA and no cost in Notion becomes a subtask of the ORIGINAL export task, assigned
      to Christian: add the cost in Notion, complete the subtask.
-  4. When all of those subtasks are complete the agent reads Notion again, rebuilds the file and attaches the
-     updated file to the "Submit" task.
+     A subtask that is still open from an earlier week is kept, not made again.
+  4. When all of those subtasks are complete the agent reads Notion again and attaches a second file, with only
+     the costs that were missing, to the "Submit" task. The first upload does not wait for it.
   5. Gitty uploads the file to Amazon, then pastes Amazon's two lists (Documentation required, Denied) as
      comments on the "Submit" task.
   6. Each listed FNSKU that still matters becomes one task for Azel in "Updated sourcing cost: invoice needed"
@@ -100,8 +101,9 @@ def _dec(v):
         return None
 
 
-def build_file(raw: bytes, inv: dict, by_fnsku: dict, by_sku: dict) -> dict:
-    """Fill "Seller New Cost" in Amazon's own export. Returns the new file plus what went in and what is missing."""
+def build_file(raw: bytes, inv: dict, by_fnsku: dict, by_sku: dict, only: set | None = None) -> dict:
+    """Fill "Seller New Cost" in Amazon's own export. Returns the new file plus what went in and what is missing.
+    only: fill just these FNSKUs (used for the follow-up file, so costs already sent are not sent twice)."""
     is_xlsx = raw[:2] == b"PK"
     if is_xlsx:
         import openpyxl
@@ -129,7 +131,7 @@ def build_file(raw: bytes, inv: dict, by_fnsku: dict, by_sku: dict) -> dict:
             continue
         seen.add(fnsku)
         sku, units = inv[fnsku]
-        if skip_sku(sku):
+        if skip_sku(sku) or (only is not None and fnsku not in only):
             continue
         cost = by_fnsku.get(fnsku) or by_sku.get(sku.upper())
         if cost is None:
@@ -151,7 +153,7 @@ def build_file(raw: bytes, inv: dict, by_fnsku: dict, by_sku: dict) -> dict:
             r[c_new] = f"{cost:.2f}"
     not_in_file = []
     for fnsku, (sku, units) in inv.items():
-        if fnsku in seen or skip_sku(sku):
+        if fnsku in seen or skip_sku(sku) or (only is not None and fnsku not in only):
             continue
         cost = by_fnsku.get(fnsku) or by_sku.get(sku.upper())
         if cost is None:
@@ -232,15 +234,16 @@ def _attach(token, task_gid, name, data):
 
 
 def _start_week(conn, token, secs, task, att, inv, by_fnsku, by_sku) -> dict:
+    still_open = _open_missing(conn, token)     # first, so an Asana error here leaves no half-made week
     a = _a("GET", f"/attachments/{att}", token, params={"opt_fields": "download_url,name"})
     b = build_file(requests.get(a["download_url"], timeout=120).content, inv, by_fnsku, by_sku)
     today = _today()
     has_missing = bool(b["missing"])
     notes = ("The agent filled in \"Seller New Cost\" in Amazon's own export wherever our Notion cost is higher than "
              "the cost Amazon has. " + _summary_lines(b) + "\n\n"
-             + (f"WAIT: {len(b['missing'])} item(s) with stock have no cost in Notion. They are subtasks on the "
-                "export task, assigned to Christian. When they are all complete the agent attaches an UPDATED file "
-                "here. Upload that one, not the first one.\n\n" if has_missing else "")
+             + (f"Do NOT wait for these: {len(b['missing'])} item(s) with stock have no cost in Notion. They are subtasks "
+                "on the export task, assigned to Christian. When they are all complete the agent attaches a second "
+                "file here with only those costs. Upload that one too.\n\n" if has_missing else "")
              + "1. Seller Central > Manage Your Sourcing Cost > Bulk upload. Upload the attached file.\n"
              "2. When Amazon has processed it, filter the page by \"Documentation required\". Select all the rows on "
              "the page, copy, and paste them as a comment on this task.\n"
@@ -251,10 +254,16 @@ def _start_week(conn, token, secs, task, att, inv, by_fnsku, by_sku) -> dict:
         "name": f"Submit sourcing cost file to Amazon ({today:%a %b %-d})", "projects": [cm.PROJECT],
         "memberships": [{"project": cm.PROJECT, "section": secs["export"]}],
         "assignee": (task.get("assignee") or {}).get("gid") or OWNER,      # whoever did the export gets the next step
-        "due_on": str(today + timedelta(days=1 if has_missing else 0)), "notes": notes}})["gid"]
+        "due_on": str(today), "notes": notes}})["gid"]
     _attach(token, ft, f"Amazon-sourcing-cost-upload-{today}.{b['ext']}", b["data"])
-    made = 0
+    made = carried = 0
     for m in b["missing"][:MAX_SUBTASKS]:
+        if m["fnsku"] in still_open:         # Christian already has a task for this item: keep it, make no second one
+            with conn.cursor() as cur:
+                cur.execute("UPDATE cost_check_missing SET export_task_gid=%s, units=%s WHERE subtask_gid=%s",
+                            (task["gid"], m["units"], still_open[m["fnsku"]]))
+            carried += 1
+            continue
         st = _a("POST", f"/tasks/{task['gid']}/subtasks", token, json={"data": {
             "name": f"Missing cost | {m['sku']} | {m['fnsku']} | {m['units']} unit(s) at FBA",
             "assignee": MISSING_OWNER, "due_on": str(today + timedelta(days=1)),
@@ -270,8 +279,26 @@ def _start_week(conn, token, secs, task, att, inv, by_fnsku, by_sku) -> dict:
     with conn.cursor() as cur:
         cur.execute("""INSERT INTO cost_check_weeks (export_task_gid, attachment_gid, state, file_task_gid, items, missing,
                                                      files_made) VALUES (%s,%s,%s,%s,%s,%s,1)""",
-                    (task["gid"], att, "waiting_costs" if made else "file_ready", ft, len(b["items"]), made))
-    return {"export_task": task["gid"], "file_task": ft, "items": len(b["items"]), "missing_subtasks": made}
+                    (task["gid"], att, "waiting_costs" if made or carried else "file_ready", ft, len(b["items"]),
+                     made + carried))
+    return {"export_task": task["gid"], "file_task": ft, "items": len(b["items"]), "missing_subtasks": made,
+            "missing_carried_over": carried}
+
+
+def _open_missing(conn, token) -> dict:
+    """{fnsku: subtask} for the missing-cost subtasks of earlier weeks that are still open in Asana."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT fnsku, subtask_gid FROM cost_check_missing WHERE resolved_at IS NULL")
+        rows = cur.fetchall()
+    out = {}
+    for fnsku, gid in rows:
+        try:
+            if not _a("GET", f"/tasks/{gid}", token, params={"opt_fields": "completed"}).get("completed"):
+                out[fnsku] = gid
+        except RuntimeError as exc:
+            if not str(exc).startswith("Asana 404"):     # 404 = the subtask was deleted
+                raise                        # a passing Asana error must not turn into a second set of tasks
+    return out
 
 
 def _check_missing(conn, token, week, inv, by_fnsku, by_sku) -> dict | None:
@@ -301,15 +328,23 @@ def _check_missing(conn, token, week, inv, by_fnsku, by_sku) -> dict | None:
             cur.execute("UPDATE cost_check_missing SET resolved_at=now(), cost_found=%s WHERE subtask_gid=%s", (found, gid))
     if still:
         return None
-    a = _a("GET", f"/attachments/{att}", token, params={"opt_fields": "download_url"})
-    b = build_file(requests.get(a["download_url"], timeout=120).content, inv, by_fnsku, by_sku)
-    today = _today()
-    _attach(token, ft, f"Amazon-sourcing-cost-upload-{today}-UPDATED.{b['ext']}", b["data"])
-    _a("POST", f"/tasks/{ft}/stories", token, json={"data": {"text":
-       "UPDATED file attached: all missing-cost subtasks are complete. Upload this file to Amazon, not the earlier "
-       "one. " + _summary_lines(b)}})
     with conn.cursor() as cur:
-        cur.execute("""UPDATE cost_check_weeks SET state='file_ready', items=%s, files_made=files_made+1, updated_at=now()
+        cur.execute("SELECT fnsku FROM cost_check_missing WHERE export_task_gid=%s AND cost_found", (export_gid,))
+        found_now = {r[0] for r in cur.fetchall()}
+    a = _a("GET", f"/attachments/{att}", token, params={"opt_fields": "download_url"})
+    b = build_file(requests.get(a["download_url"], timeout=120).content, inv, by_fnsku, by_sku, only=found_now)
+    today = _today()
+    if b["items"] or b["not_in_file"]:
+        if b["items"]:
+            _attach(token, ft, f"Amazon-sourcing-cost-upload-{today}-SECOND-FILE.{b['ext']}", b["data"])
+        _a("POST", f"/tasks/{ft}/stories", token, json={"data": {"text":
+           ("Second file attached. It has only the costs that were missing before, so upload it as well as the first "
+            "one. " if b["items"] else "The missing costs are now in Notion. ")
+           + _summary_lines(b)}})
+        # the task may already be complete after the first upload: open it again so the second file is seen
+        _a("PUT", f"/tasks/{ft}", token, json={"data": {"completed": False, "due_on": str(today)}})
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE cost_check_weeks SET state='file_ready', items=coalesce(items, 0) + %s, files_made=files_made+1, updated_at=now()
                        WHERE export_task_gid=%s""", (len(b["items"]), export_gid))
     return {"export_task": export_gid, "updated_file_items": len(b["items"])}
 
@@ -426,11 +461,17 @@ def process(conn, token: str) -> dict:
     # 2 and 3. weeks in progress
     with conn.cursor() as cur:
         cur.execute("""SELECT export_task_gid, attachment_gid, file_task_gid, state FROM cost_check_weeks
-                       WHERE created_at > now() - interval '28 days'""")
+                       WHERE created_at > now() - interval '28 days' ORDER BY created_at DESC""")
         weeks = cur.fetchall()
-    for export_gid, att, ft, state in weeks:
+    for n, (export_gid, att, ft, state) in enumerate(weeks):
         try:
-            if state == "waiting_costs":
+            if state == "waiting_costs" and n > 0:         # a newer export replaced this one: no more files on it
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE cost_check_missing SET resolved_at=now() WHERE export_task_gid=%s AND resolved_at IS NULL",
+                                (export_gid,))
+                    cur.execute("UPDATE cost_check_weeks SET state='replaced', updated_at=now() WHERE export_task_gid=%s",
+                                (export_gid,))
+            elif state == "waiting_costs":
                 r = _check_missing(conn, token, (export_gid, att, ft), inv, by_fnsku, by_sku)
                 if r:
                     out["updated"].append(r)

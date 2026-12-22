@@ -942,7 +942,8 @@ CLAIM_COLS = ["reimbursement_id", "sku", "approval_date", "deadline", "reason", 
 
 def _load_groups(conn, today: date) -> list[dict]:
     """One row per reimbursement + SKU from the last 60 days. Amazon's later corrections (GeneralAdjustment rows
-    pointing at it) are added to what was paid; reimbursements Amazon reversed are left out."""
+    pointing at it) are added to what was paid; items Amazon reversed are left out. Only the reversed item: one
+    inbound reimbursement can hold 20 SKUs, and a reversal of one must not hide the others."""
     with conn.cursor() as cur:
         cur.execute("""
             SELECT r.reimbursement_id, r.sku, max(r.fnsku), max(r.asin), max(r.reason), min(r.approval_date),
@@ -956,7 +957,7 @@ def _load_groups(conn, today: date) -> list[dict]:
             WHERE r.reason = ANY(%s) AND r.quantity_reimbursed_cash > 0 AND r.approval_date >= %s
               AND r.sku IS NOT NULL AND r.sku <> ''
               AND NOT EXISTS (SELECT 1 FROM fba_reimbursements x
-                              WHERE x.original_reimbursement_id = r.reimbursement_id
+                              WHERE x.original_reimbursement_id = r.reimbursement_id AND x.sku = r.sku
                                 AND x.reason = 'Reimbursement_Reversal')
             GROUP BY r.reimbursement_id, r.sku""",
                     (list(_reasons()), today - timedelta(days=DISPUTE_DAYS)))
@@ -1071,9 +1072,6 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
             except Exception as exc:
                 summary["cost_check_error"] = f"{type(exc).__name__}: {exc}"
         am_costs = case_monitor.amazon_costs(conn)
-        with conn.cursor() as cur:      # when Amazon approved our cost, per FNSKU (text timestamp from its export)
-            cur.execute("SELECT fnsku, left(updated_at, 10) FROM amazon_sourcing_costs WHERE source = 'SELLER'")
-            cost_approved_on = {f: d for f, d in cur.fetchall() if d and re.match(r"\d{4}-\d\d-\d\d$", d)}
 
         counts, to_task, held, held_short, fresh = {}, [], {}, Decimal("0"), {}
         for g in groups:
@@ -1083,13 +1081,8 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
             fresh[(c["reimbursement_id"], c["sku"])] = c
             if c["verdict"] == "claim" and c["reimbursement_id"] in filed:
                 c["verdict"] = "filed_by_hand"
-            if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked:
-                # Amazon does not re-pay a reimbursement issued before it approved our cost. Skip the task only when
-                # that is certain: Amazon's file shows our cost was approved on a date after this reimbursement.
-                # No approved cost, or no readable date: not certain, so the task is created as before.
-                on = cost_approved_on.get(c["fnsku"])
-                if on and c.get("approval_date") and on > str(c["approval_date"]):
-                    c["verdict"] = "paid_before_cost_approved"
+            # A cost approved AFTER Amazon paid is still worth a case: 345 of the 347 top-ups Amazon paid from
+            # Sep to Dec 17, 2026 were for those. Such claims used to be skipped here.
             if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked \
                     and (c["deadline"] - today).days < MIN_DAYS_LEFT:
                 c["verdict"] = "too_late"       # Amazon declines anything filed after day 60; not enough time left

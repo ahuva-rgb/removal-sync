@@ -60,6 +60,17 @@ def _money(v) -> str:
     return f"${float(v or 0):,.2f}"
 
 
+PAID_AFTER_CASE_SQL = """
+    SELECT count(*), coalesce(sum(g.amount_total), 0)
+      FROM fba_reimbursements g
+     WHERE g.reason = 'GeneralAdjustment' AND g.amount_total > 0
+       AND g.approval_date > current_date - 7
+       AND EXISTS (SELECT 1 FROM payment_claims p
+                    WHERE p.reimbursement_id = g.original_reimbursement_id AND p.sku = g.sku
+                      AND (p.asana_task_gid IS NOT NULL OR p.submitted_at IS NOT NULL)
+                      AND (p.task_created_at IS NULL OR g.approval_date >= p.task_created_at::date))"""
+
+
 def gather(conn) -> dict:
     """All the numbers. Each block is independent: one failing never hides the others."""
     d: dict = {}
@@ -74,8 +85,9 @@ def gather(conn) -> dict:
     block("agent3", lambda cur: {
         "new_tasks": _q(cur, """SELECT count(*), coalesce(sum(shortfall), 0) FROM payment_claims
                                  WHERE task_created_at > now() - interval '7 days'""")[0],
-        "paid": _q(cur, """SELECT count(*), coalesce(sum(shortfall), 0) FROM payment_claims
-                            WHERE monitor_state IN ('paid', 'paid_short') AND task_completed_at > now() - interval '7 days'""")[0],
+        # Read from Amazon's own report, not from monitor_state: a task closed by hand or by an approval email never
+        # gets the state "paid", so counting states showed $0 in weeks when Amazon did pay.
+        "paid": _q(cur, PAID_AFTER_CASE_SQL)[0],
         "open": _q(cur, """SELECT coalesce(monitor_state, 'to file'), count(*), coalesce(sum(shortfall), 0) FROM payment_claims
                             WHERE asana_task_gid IS NOT NULL AND task_completed_at IS NULL GROUP BY 1 ORDER BY 2 DESC"""),
         "deadlines": _q(cur, """SELECT sku, reimbursement_id, deadline, shortfall FROM payment_claims
@@ -112,6 +124,8 @@ def gather(conn) -> dict:
         "failed_runs": _q(cur, """SELECT (SELECT count(*) FROM payment_agent_runs WHERE status NOT IN ('ok','running') AND started_at > now() - interval '7 days')
                                        + (SELECT count(*) FROM shipment_agent_runs WHERE status NOT IN ('ok','running','interrupted') AND started_at > now() - interval '7 days')
                                        + (SELECT count(*) FROM claims_sync_runs WHERE status NOT IN ('ok','running') AND started_at > now() - interval '7 days')""")[0][0],
+        "shipments_skipped": _q(cur, """SELECT count(*) FROM shipment_agent_runs WHERE started_at > now() - interval '7 days'
+                                         AND summary->>'tasks' LIKE 'skipped%'""")[0][0],
         "case_emails": _q(cur, "SELECT count(*) FROM case_emails WHERE received_at > now() - interval '7 days'")[0][0],
         "cost_file": _q(cur, "SELECT max(loaded_at) FROM amazon_sourcing_costs")[0][0],
     })
@@ -133,7 +147,7 @@ def render(d: dict, today) -> str:
     if not err("agent3"):
         a = d["agent3"]
         L.append(f"- New tasks this week: {a['new_tasks'][0]}, worth {_money(a['new_tasks'][1])}")
-        L.append(f"- Paid by Amazon this week after a case: {a['paid'][0]}, worth {_money(a['paid'][1])}")
+        L.append(f"- Extra paid by Amazon this week on items we had a dispute task for (while Genie is active, some may be Genie's cases): {a['paid'][0]}, worth {_money(a['paid'][1])}")
         names = {"to file": "Waiting to be filed", "submitted": "Case submitted, agent watching", "sas_needed": "SAS case needed",
                  "fix_cost": "Sourcing cost needs fixing", "sas_submitted": "SAS case submitted", "denied": "Denied, needs your decision",
                  "reply_to_read": "Amazon reply to read", "cost_now_approved": "Cost approved, open a new case"}
@@ -180,7 +194,10 @@ def render(d: dict, today) -> str:
                            ("Inventory ledger data", "ledger"), ("Reimbursement and returns data", "claims_data")):
             row = h[key][0] if h[key] else None
             L.append(f"- {label}: " + (f"last run {row[1].astimezone(TZ):%a %b %-d %-I:%M %p}, {row[0]}" if row else "never ran"))
-        L.append(f"- Runs that failed this week: {h['failed_runs']}")
+        L.append(f"- Runs that failed or had a problem this week: {h['failed_runs']}")
+        if h.get("shipments_skipped"):
+            L.append(f"- WARNING: the shipment agent could not create tasks on {h['shipments_skipped']} run(s) this week, because it "
+                     "could not read a board or the shipment items.")
         L.append(f"- Amazon emails read from the cases inbox this week: {h['case_emails']}")
         if h["cost_file"]:
             age = (datetime.now(timezone.utc) - h["cost_file"]).days
