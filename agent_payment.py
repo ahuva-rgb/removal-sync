@@ -942,7 +942,8 @@ CLAIM_COLS = ["reimbursement_id", "sku", "approval_date", "deadline", "reason", 
 
 def _load_groups(conn, today: date) -> list[dict]:
     """One row per reimbursement + SKU from the last 60 days. Amazon's later corrections (GeneralAdjustment rows
-    pointing at it) are added to what was paid; reimbursements Amazon reversed are left out."""
+    pointing at it) are added to what was paid; items Amazon reversed are left out. Only the reversed item: one
+    inbound reimbursement can hold 20 SKUs, and a reversal of one must not hide the others."""
     with conn.cursor() as cur:
         cur.execute("""
             SELECT r.reimbursement_id, r.sku, max(r.fnsku), max(r.asin), max(r.reason), min(r.approval_date),
@@ -956,7 +957,7 @@ def _load_groups(conn, today: date) -> list[dict]:
             WHERE r.reason = ANY(%s) AND r.quantity_reimbursed_cash > 0 AND r.approval_date >= %s
               AND r.sku IS NOT NULL AND r.sku <> ''
               AND NOT EXISTS (SELECT 1 FROM fba_reimbursements x
-                              WHERE x.original_reimbursement_id = r.reimbursement_id
+                              WHERE x.original_reimbursement_id = r.reimbursement_id AND x.sku = r.sku
                                 AND x.reason = 'Reimbursement_Reversal')
             GROUP BY r.reimbursement_id, r.sku""",
                     (list(_reasons()), today - timedelta(days=DISPUTE_DAYS)))
