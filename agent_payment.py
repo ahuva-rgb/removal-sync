@@ -871,7 +871,8 @@ def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
                 _asana("PUT", f"/tasks/{gid}", token, json={"data": {"due_on": str(check_on)}})
                 _asana("POST", f"/tasks/{gid}/stories", token, json={"data": {"text":
                        f"Check on this on {check_on:%a %b %-d}: open Manage Your Sourcing Cost (or the case) and see "
-                       "whether Amazon approved the cost. Approved = complete this task. Denied = move it to "
+                       "whether Amazon approved the cost. Approved = move this task to 'Sourcing cost updated: done' "
+                       "(not to 'Approved', which is for reimbursement cases). Denied = move it to "
                        "'Updated sourcing cost: denied'. The agent does not watch these, so this check is yours."}})
                 bumped += 1
                 done_at = True
@@ -883,6 +884,7 @@ def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
             with conn.cursor() as cur:
                 cur.execute("UPDATE cost_update_tasks SET check_due_set_at=now() WHERE asana_task_gid=%s", (gid,))
     out["check_dates_set"] = bumped
+    out["moved_to_done"] = _tidy_cost_tasks_done(conn, token)
     with conn.cursor() as cur:      # say so once on the task when no invoice could be found
         cur.execute("""SELECT asana_task_gid, invoice_attach_note FROM cost_update_tasks
                        WHERE invoice_attached_at IS NULL AND invoice_attach_tries = 1""")
@@ -895,6 +897,40 @@ def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
         except Exception:
             pass
     return out
+
+
+COST_DONE_SECTION = "Sourcing cost updated: done"
+
+
+def _tidy_cost_tasks_done(conn, token: str) -> int:
+    """Sourcing-cost upload tasks and reimbursement cases are two different things: a finished cost-update task goes
+    to its own "Sourcing cost updated: done" section, never to "Approved" (which holds approved cases)."""
+    secs = {s["name"].strip().lower(): s["gid"] for s in _asana("GET", f"/projects/{ASANA_PROJECT_GID}/sections", token)}
+    done = secs.get(COST_DONE_SECTION.lower())
+    if not done:
+        done = _asana("POST", f"/projects/{ASANA_PROJECT_GID}/sections", token,
+                      json={"data": {"name": COST_DONE_SECTION}})["gid"]
+    with conn.cursor() as cur:
+        cur.execute("SELECT asana_task_gid FROM cost_update_tasks")
+        mine = {r[0] for r in cur.fetchall()}
+    moved = 0
+    watch = [g for n, g in secs.items() if n.startswith("approved") or n in COST_TASK_SECTIONS or n.startswith("submitted")]
+    for sec_gid in watch:
+        try:
+            tasks = _asana("GET", f"/sections/{sec_gid}/tasks", token, params={"opt_fields": "completed", "limit": 100})
+        except Exception:
+            continue
+        for t in tasks:
+            if t["gid"] in mine and t.get("completed"):
+                try:
+                    _asana("POST", f"/sections/{done}/addTask", token, json={"data": {"task": t["gid"]}})
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE cost_update_tasks SET task_completed_at=coalesce(task_completed_at, now()) "
+                                    "WHERE asana_task_gid=%s", (t["gid"],))
+                    moved += 1
+                except Exception:
+                    continue
+    return moved
 
 
 def set_submitted_check_dates(conn, token: str) -> dict:
@@ -1083,13 +1119,9 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
             fresh[(c["reimbursement_id"], c["sku"])] = c
             if c["verdict"] == "claim" and c["reimbursement_id"] in filed:
                 c["verdict"] = "filed_by_hand"
-            if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked:
-                # Amazon does not re-pay a reimbursement issued before it approved our cost. Skip the task only when
-                # that is certain: Amazon's file shows our cost was approved on a date after this reimbursement.
-                # No approved cost, or no readable date: not certain, so the task is created as before.
-                on = cost_approved_on.get(c["fnsku"])
-                if on and c.get("approval_date") and on > str(c["approval_date"]):
-                    c["verdict"] = "paid_before_cost_approved"
+            # (Dec 22) No skip for a cost approved after the reimbursement date: Amazon's own decline text says a
+            # reimbursement still inside the 60-day window is re-evaluated on request, so every 100% short-pay
+            # gets a task until a top-up equal to the shortfall posts.
             if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked \
                     and (c["deadline"] - today).days < MIN_DAYS_LEFT:
                 c["verdict"] = "too_late"       # Amazon declines anything filed after day 60; not enough time left
@@ -1233,3 +1265,100 @@ def status():
                 "claims_waiting_for_a_task": waiting, "verdicts": verdicts, "recent_runs": runs}
     finally:
         conn.close()
+
+
+# ------------------------------------------------ credit-memo re-check (read-only) ---
+
+def credit_check(conn, token: str, attached_on: date) -> dict:
+    """Re-read the invoice PDFs the agent attached to cost-update tasks on one day and say which are credit
+    memos / returns credits. Nothing is removed or changed in Asana: the result is written to
+    credit_check_results for review."""
+    from invoice_pdf import is_credit, pdf_text
+    with conn.cursor() as cur:
+        cur.execute("""CREATE TABLE IF NOT EXISTS credit_check_results (
+                           asana_task_gid text, attachment_gid text, attached_on date, sku text, upc text,
+                           attachment_name text, verdict text, evidence text, checked_at timestamptz DEFAULT now(),
+                           PRIMARY KEY (asana_task_gid, attachment_gid))""")
+        try:
+            cur.execute("GRANT SELECT ON credit_check_results TO ledger_reader")
+        except Exception:
+            pass
+        cur.execute("""SELECT asana_task_gid, sku, upc FROM cost_update_tasks
+                       WHERE invoice_attached_at::date = %s ORDER BY sku""", (attached_on,))
+        tasks = cur.fetchall()
+    out = {"tasks": len(tasks), "attachments": 0, "credits": 0, "unreadable": 0}
+    for gid, sku, upc in tasks:
+        try:
+            atts = _asana("GET", "/attachments", token, params={"parent": gid, "opt_fields": "name,download_url,created_at"})
+        except Exception as exc:
+            atts, note = [], f"attachments could not be listed ({type(exc).__name__})"
+            with conn.cursor() as cur:
+                cur.execute("""INSERT INTO credit_check_results VALUES (%s,%s,%s,%s,%s,%s,%s,%s,now())
+                               ON CONFLICT (asana_task_gid, attachment_gid) DO UPDATE SET verdict=EXCLUDED.verdict,
+                               evidence=EXCLUDED.evidence, checked_at=now()""",
+                            (gid, "-", attached_on, sku, upc, "", "error", note))
+            continue
+        for a in atts:
+            if not (a.get("name") or "").lower().endswith(".pdf"):
+                continue
+            out["attachments"] += 1
+            verdict, evidence = "invoice", ""
+            try:
+                data = requests.get(a["download_url"], timeout=60).content
+                text = pdf_text(data)
+                m = re.search(r"\b(credit\s*memo|returns?\s*credit|credit\s*note)\b", text, re.I)
+                if is_credit(text) and m:
+                    verdict = "credit"
+                    out["credits"] += 1
+                    s = max(0, m.start() - 60)
+                    evidence = " ".join(text[s:m.end() + 60].split())
+                elif not text.strip():
+                    verdict, evidence = "unreadable", "no searchable text (scan?)"
+                    out["unreadable"] += 1
+                else:
+                    first = " ".join(text.split())[:120]
+                    evidence = first
+            except Exception as exc:
+                verdict, evidence = "error", f"{type(exc).__name__}: {str(exc)[:120]}"
+                out["unreadable"] += 1
+            with conn.cursor() as cur:
+                cur.execute("""INSERT INTO credit_check_results VALUES (%s,%s,%s,%s,%s,%s,%s,%s,now())
+                               ON CONFLICT (asana_task_gid, attachment_gid) DO UPDATE SET verdict=EXCLUDED.verdict,
+                               evidence=EXCLUDED.evidence, attachment_name=EXCLUDED.attachment_name, checked_at=now()""",
+                            (gid, a["gid"], attached_on, sku, upc, a.get("name") or "", verdict, evidence))
+    return out
+
+
+_credit_lock = threading.Lock()
+_credit_last: dict = {}
+
+
+def _credit_check_bg(attached_on: date):
+    global _credit_last
+    conn = ledger._db()
+    try:
+        _credit_last = {"state": "running", "attached_on": str(attached_on)}
+        _credit_last = {"state": "done", "attached_on": str(attached_on),
+                        **credit_check(conn, os.environ.get("ASANA_TOKEN", ""), attached_on)}
+    except Exception as exc:
+        _credit_last = {"state": "failed", "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        conn.close()
+        _credit_lock.release()
+
+
+@router.post("/credit-check")
+def credit_check_start(attached_on: date = Query(...), x_sync_token: str = Header("")):
+    """Read-only: re-reads the PDFs attached to cost-update tasks on that day and flags credit memos.
+    Results land in credit_check_results; nothing in Asana is touched."""
+    if not ledger.LEDGER_SYNC_TOKEN or x_sync_token != ledger.LEDGER_SYNC_TOKEN:
+        raise HTTPException(401, "bad or missing X-Sync-Token")
+    if not _credit_lock.acquire(blocking=False):
+        return {"started": False, "reason": "a credit check is already running"}
+    threading.Thread(target=_credit_check_bg, args=(attached_on,), daemon=True).start()
+    return {"started": True, "attached_on": str(attached_on)}
+
+
+@router.get("/credit-check/status")
+def credit_check_status():
+    return {"running": _credit_lock.locked(), **_credit_last}

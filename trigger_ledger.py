@@ -17,6 +17,22 @@ url = os.environ.get("REMOVAL_SYNC_URL", "https://removal-sync.onrender.com").rs
 headers = {"X-Sync-Token": os.environ["LEDGER_SYNC_TOKEN"]}
 ok = True
 
+if os.environ.get("CREDIT_CHECK_DATE"):
+    # One-off, read-only: re-read the invoice PDFs attached to cost-update tasks on that day and flag
+    # credit memos (results in credit_check_results). Runs alone; the daily syncs are skipped on this run.
+    import time
+    r = requests.post(f"{url}/agents/payment-accuracy/credit-check",
+                      params={"attached_on": os.environ["CREDIT_CHECK_DATE"]}, headers=headers, timeout=120)
+    print("credit check:", r.status_code, r.text)
+    s = {}
+    for _ in range(170):
+        time.sleep(10)
+        s = requests.get(f"{url}/agents/payment-accuracy/credit-check/status", timeout=60).json()
+        if not s.get("running"):
+            break
+    print("credit check result:", s)
+    sys.exit(0 if r.ok else 1)
+
 r = requests.post(f"{url}/ledger/sync", params={"mode": os.environ.get("LEDGER_MODE", "auto")},
                   headers=headers, timeout=120)
 print("ledger:", r.status_code, r.text)

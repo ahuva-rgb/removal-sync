@@ -579,6 +579,23 @@ def monitor(conn, token: str, fresh: dict, dry_run: bool, now: datetime | None =
         "completed_since": "now",
         "opt_fields": "name,memberships.section.gid,memberships.project.gid,custom_fields.name,"
                       "custom_fields.text_value,custom_fields.display_value,custom_fields.enabled"})
+    # A task someone reopened in Asana after the agent (or a clean-up) closed it is live again: clear the closed
+    # marks so the monitor watches it and the agent never re-closes it as a duplicate.
+    open_gids = {t["gid"] for t in tasks}
+    with conn.cursor() as cur:
+        cur.execute("""SELECT asana_task_gid FROM payment_claims
+                       WHERE asana_task_gid IS NOT NULL AND task_completed_at IS NOT NULL""")
+        reopened = [r[0] for r in cur.fetchall() if r[0] in open_gids]
+        if reopened:
+            cur.execute("""UPDATE payment_claims SET task_completed_at=NULL, monitor_state=NULL,
+                             monitor_note='reopened in Asana ' || to_char(now(), 'Mon DD')
+                           WHERE asana_task_gid = ANY(%s)""", (reopened,))
+            cur.execute("""SELECT reimbursement_id, sku, fnsku, pct, quantity, cost, correct_total, paid_total,
+                                  asana_task_gid, submitted_at, sas_submitted_at, task_created_at,
+                                  (invoice_attached_at IS NOT NULL)
+                           FROM payment_claims WHERE asana_task_gid = ANY(%s)""", (reopened,))
+            claims.update({r[8]: dict(zip(cols, r)) for r in cur.fetchall()})
+    out["reopened_in_asana"] = len(reopened)
     actions, counts, case_ids = [], {}, []
     for task in sorted(tasks, key=lambda x: x["gid"]):
         c = claims.get(task["gid"])
