@@ -74,7 +74,8 @@ BOARDS = {   # where a shipment may already have a task
     "1211824376125946": "New Shipment Reconciliation",
     "1220620863326159": "Reimbursements to File",
     "1220818804510392": "Reimbursement Case Discrepancy",
-    "1211663281581349": "Reimbursement Case Discrepancy (old)",
+    # The old "Reimbursement Case Discrepancy" board (1211663281581349) was deleted about Dec 9, 2026. While it was
+    # still listed here every run failed to read it and created no tasks (Dec 10 to 22).
 }
 _SHIPMENT_ID = re.compile(r"FBA[0-9A-Z]{8,10}")
 
@@ -859,6 +860,7 @@ def run(dry_run: bool = True) -> dict:
                 summary["recheck_error"] = str(exc)[:200]
         else:
             summary["tasks"] = "skipped: the boards or the shipment items could not be read, so no task was planned or created"
+            errors.append(f"NO TASKS CREATED, a board or the shipment items could not be read: {summary.get('boards') or summary.get('boards_error')}"[:400])
         if os.environ.get("ASANA_TOKEN"):
             progress("watching the shipment cases")
             try:

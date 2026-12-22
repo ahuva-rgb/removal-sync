@@ -124,6 +124,8 @@ def gather(conn) -> dict:
         "failed_runs": _q(cur, """SELECT (SELECT count(*) FROM payment_agent_runs WHERE status NOT IN ('ok','running') AND started_at > now() - interval '7 days')
                                        + (SELECT count(*) FROM shipment_agent_runs WHERE status NOT IN ('ok','running','interrupted') AND started_at > now() - interval '7 days')
                                        + (SELECT count(*) FROM claims_sync_runs WHERE status NOT IN ('ok','running') AND started_at > now() - interval '7 days')""")[0][0],
+        "shipments_skipped": _q(cur, """SELECT count(*) FROM shipment_agent_runs WHERE started_at > now() - interval '7 days'
+                                         AND summary->>'tasks' LIKE 'skipped%'""")[0][0],
         "case_emails": _q(cur, "SELECT count(*) FROM case_emails WHERE received_at > now() - interval '7 days'")[0][0],
         "cost_file": _q(cur, "SELECT max(loaded_at) FROM amazon_sourcing_costs")[0][0],
     })
@@ -192,7 +194,10 @@ def render(d: dict, today) -> str:
                            ("Inventory ledger data", "ledger"), ("Reimbursement and returns data", "claims_data")):
             row = h[key][0] if h[key] else None
             L.append(f"- {label}: " + (f"last run {row[1].astimezone(TZ):%a %b %-d %-I:%M %p}, {row[0]}" if row else "never ran"))
-        L.append(f"- Runs that failed this week: {h['failed_runs']}")
+        L.append(f"- Runs that failed or had a problem this week: {h['failed_runs']}")
+        if h.get("shipments_skipped"):
+            L.append(f"- WARNING: the shipment agent could not create tasks on {h['shipments_skipped']} run(s) this week, because it "
+                     "could not read a board or the shipment items.")
         L.append(f"- Amazon emails read from the cases inbox this week: {h['case_emails']}")
         if h["cost_file"]:
             age = (datetime.now(timezone.utc) - h["cost_file"]).days
