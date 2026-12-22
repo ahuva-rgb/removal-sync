@@ -1071,9 +1071,6 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
             except Exception as exc:
                 summary["cost_check_error"] = f"{type(exc).__name__}: {exc}"
         am_costs = case_monitor.amazon_costs(conn)
-        with conn.cursor() as cur:      # when Amazon approved our cost, per FNSKU (text timestamp from its export)
-            cur.execute("SELECT fnsku, left(updated_at, 10) FROM amazon_sourcing_costs WHERE source = 'SELLER'")
-            cost_approved_on = {f: d for f, d in cur.fetchall() if d and re.match(r"\d{4}-\d\d-\d\d$", d)}
 
         counts, to_task, held, held_short, fresh = {}, [], {}, Decimal("0"), {}
         for g in groups:
@@ -1083,13 +1080,8 @@ def run(dry_run: bool = False, refresh_costs: bool = True, today: date | None = 
             fresh[(c["reimbursement_id"], c["sku"])] = c
             if c["verdict"] == "claim" and c["reimbursement_id"] in filed:
                 c["verdict"] = "filed_by_hand"
-            if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked:
-                # Amazon does not re-pay a reimbursement issued before it approved our cost. Skip the task only when
-                # that is certain: Amazon's file shows our cost was approved on a date after this reimbursement.
-                # No approved cost, or no readable date: not certain, so the task is created as before.
-                on = cost_approved_on.get(c["fnsku"])
-                if on and c.get("approval_date") and on > str(c["approval_date"]):
-                    c["verdict"] = "paid_before_cost_approved"
+            # A cost approved AFTER Amazon paid is still worth a case: 345 of the 347 top-ups Amazon paid from
+            # Sep to Dec 17, 2026 were for those. Such claims used to be skipped here.
             if c["verdict"] == "claim" and (c["reimbursement_id"], c["sku"]) not in tasked \
                     and (c["deadline"] - today).days < MIN_DAYS_LEFT:
                 c["verdict"] = "too_late"       # Amazon declines anything filed after day 60; not enough time left
