@@ -74,7 +74,6 @@ BOARDS = {   # where a shipment may already have a task
     "1211824376125946": "New Shipment Reconciliation",
     "1220620863326159": "Reimbursements to File",
     "1220818804510392": "Reimbursement Case Discrepancy",
-    "1211663281581349": "Reimbursement Case Discrepancy (old)",
 }
 _SHIPMENT_ID = re.compile(r"FBA[0-9A-Z]{8,10}")
 
