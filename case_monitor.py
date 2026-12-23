@@ -42,18 +42,26 @@ EXPORT_DAYS = (0,)                                                       # Monda
 EXPORT_ASSIGNEE = os.environ.get("COST_CHECK_OWNER_GID", "1154119528189964")   # Gitty Polter owns the weekly cost check
 
 SEC = {  # key -> (how to recognise the section by name, name to create if it is missing)
-    "to_file_100": ("to file: 100", None),
-    "to_file_50": ("to file: 50", None),
-    "needs_invoice": ("needs invoice", None),
+    # Needles are matched against the section name lower-cased with spaces and hyphens removed, so
+    # "Denied - Reimbursement Cases" and "Denied- Update Sourcing costs" are told apart.
+    "to_file_100": ("tofile:100", None),
+    "to_file_50": ("tofile:50", None),
+    "needs_invoice": ("needsinvoice", None),
     "submitted": ("submitted", None),
-    "review": ("amazon reply", None),
-    "approved": ("approved", None),
-    "denied": ("denied", None),
+    "review": ("amazonreply", None),
+    "approved": ("approvedreimbursement", "Approved- Reimbursement Received"),
+    "denied": ("deniedreimbursement", "Denied - Reimbursement Cases"),
     "fix_cost": ("fix sourcing cost", "Fix sourcing cost (no SAS case)"),
     "sas_needed": ("sas case needed", "SAS case needed"),
-    "sas_submitted": ("sas case submitted", "SAS case submitted: agent is watching"),
-    "export": ("sourcing cost export", "Sourcing cost export (Mon + Thu)"),
+    "sas_submitted": ("sascasesubmitted", "SAS case submitted: agent is watching"),
+    "export": ("sourcingcostexport", "Sourcing cost export (Mon + Thu)"),
 }
+GITTY = os.environ.get("REVIEW_OWNER_GID", "1154119528189964")   # Gitty: a 100% case denied after the SAS case
+APPROVED_UNPAID_DAYS = 9       # calendar days (~7 business) after Amazon's approval email with no payment posted
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[\s\-\u2013\u2014_]+", "", (name or "").lower())
 
 
 def live() -> bool:
@@ -172,7 +180,7 @@ def sections(token: str, create: bool) -> dict:
     have = _asana("GET", f"/projects/{PROJECT}/sections", token)["data"]
     out = {}
     for key, (needle, new_name) in SEC.items():
-        gid = next((s["gid"] for s in have if s["name"].strip().lower().startswith(needle)), None)
+        gid = next((s["gid"] for s in have if _norm(s["name"]).startswith(needle)), None)
         if gid is None and new_name and create:
             gid = _asana("POST", f"/projects/{PROJECT}/sections", token, json={"data": {"name": new_name}})["data"]["gid"]
         out[key] = gid
@@ -441,15 +449,24 @@ def decide(t: dict, now: datetime) -> dict | None:
                     "why": f"Amazon paid ${extra:,.2f} more, but it is still short ${remaining:,.2f}. This task is closed "
                            "and a new task for the remaining amount will be created."}
     sec, case_id, sas_id = t.get("section"), t.get("case_id"), t.get("sas_case_id")
-    if sec in ("approved", "denied", "export"):
+    if sec in ("denied", "export"):
         return None
     ap_at = t.get("approved_at")
+    if sec == "approved":
+        # Sitting in "Approved - Reimbursement Received" but still open: Amazon said yes, the money has not shown
+        # in the Reimbursements report yet (the paid check above completes it when it does). Chase it once.
+        if ap_at and now - ap_at >= timedelta(days=APPROVED_UNPAID_DAYS) and t.get("monitor_state") != "approved_unpaid":
+            return {"action": "approved_unpaid", "to": "approved", "assign": True, "due": 1,
+                    "why": f"Amazon approved this re-evaluation on {ap_at:%b %-d} but no payment has posted "
+                           f"{APPROVED_UNPAID_DAYS} days later. Reply on the case (or open one) quoting the approval "
+                           "email and ask for the payment to be issued. The task stays open until the money shows."}
+        return None
     if ap_at and (case_id or sas_id) and (not t.get("declined_at") or ap_at > t["declined_at"]) \
             and (not t.get("task_created_at") or ap_at >= t["task_created_at"]):
-        return {"action": "approved_by_email", "to": "approved", "complete": True,
+        return {"action": "approved_by_email", "to": "approved",
                 "why": f"Amazon approved the re-evaluation for this FNSKU (email of {ap_at:%b %-d}): \"eligible for "
-                       "re-evaluation and has been processed for reimbursement\". Amazon says to allow 4-5 business "
-                       "days for the payment to post. Nothing more to do."}
+                       "re-evaluation and has been processed for reimbursement\". Moved to Approved; the task is "
+                       "completed by the agent only once the payment shows in Amazon's reimbursement data."}
     if sec == "review":
         return None
     cost_ok = t.get("approved_cost") is not None and t.get("claim_cost") is not None and \
@@ -463,9 +480,14 @@ def decide(t: dict, now: datetime) -> dict | None:
         declined = t.get("declined_at") and since and t["declined_at"] > since
         quiet = since and now - since >= timedelta(days=SAS_QUIET_DAYS)
         if declined or quiet:
-            return {"action": "denied", "to": "denied",
-                    "why": ("Amazon declined again after the SAS case." if declined else
-                            f"No payment {SAS_QUIET_DAYS} days after the SAS case.") + " Needs a decision from Cassie."}
+            reason = ("Amazon declined again after the SAS case." if declined else
+                      f"No payment {SAS_QUIET_DAYS} days after the SAS case.")
+            if t.get("pct") == 50:
+                return {"action": "denied", "to": "denied", "complete": True,
+                        "why": reason + " 50% dispute: closed as denied."}
+            return {"action": "denied", "to": "denied", "assign_to": GITTY, "due": 1,
+                    "why": reason + " This is a 100% reimbursement, so it is not closed: assigned to Gitty to work "
+                           "through until it is paid."}
         return None
 
     if sec == "fix_cost":                                         # ---- waiting for the cost to be approved
@@ -566,10 +588,11 @@ def monitor(conn, token: str, fresh: dict, dry_run: bool, now: datetime | None =
 
     with conn.cursor() as cur:
         cur.execute("""SELECT reimbursement_id, sku, fnsku, pct, quantity, cost, correct_total, paid_total, asana_task_gid,
-                              submitted_at, sas_submitted_at, task_created_at, (invoice_attached_at IS NOT NULL)
+                              submitted_at, sas_submitted_at, task_created_at, (invoice_attached_at IS NOT NULL),
+                              monitor_state
                        FROM payment_claims WHERE asana_task_gid IS NOT NULL AND task_completed_at IS NULL""")
         cols = ["reimbursement_id", "sku", "fnsku", "pct", "quantity", "claim_cost", "correct_total", "paid_at_task",
-                "gid", "submitted_at", "sas_submitted_at", "task_created_at", "has_invoice"]
+                "gid", "submitted_at", "sas_submitted_at", "task_created_at", "has_invoice", "monitor_state"]
         claims = {r[8]: dict(zip(cols, r)) for r in cur.fetchall()}
         cur.execute("""SELECT message_id, fnsku, kind, received_at, used_for_task FROM case_emails
                        WHERE fnsku IS NOT NULL ORDER BY received_at""")
@@ -592,7 +615,7 @@ def monitor(conn, token: str, fresh: dict, dry_run: bool, now: datetime | None =
                            WHERE asana_task_gid = ANY(%s)""", (reopened,))
             cur.execute("""SELECT reimbursement_id, sku, fnsku, pct, quantity, cost, correct_total, paid_total,
                                   asana_task_gid, submitted_at, sas_submitted_at, task_created_at,
-                                  (invoice_attached_at IS NOT NULL)
+                                  (invoice_attached_at IS NOT NULL), monitor_state
                            FROM payment_claims WHERE asana_task_gid = ANY(%s)""", (reopened,))
             claims.update({r[8]: dict(zip(cols, r)) for r in cur.fetchall()})
     out["reopened_in_asana"] = len(reopened)
@@ -652,7 +675,9 @@ def _apply(conn, token, secs, gid, c, d, case_id, sas_id, case_field_gid, declin
     data = {}
     if d.get("due"):
         data["due_on"] = str((now.astimezone(TZ) + timedelta(days=d["due"])).date())
-    if d.get("assign") and ASSIGNEE and ASSIGNEE.lower() != "none":
+    if d.get("assign_to"):
+        data["assignee"] = d["assign_to"]
+    elif d.get("assign") and ASSIGNEE and ASSIGNEE.lower() != "none":
         data["assignee"] = ASSIGNEE
     if d.get("clear_case_id") and case_field_gid:
         data["custom_fields"] = {case_field_gid: ""}

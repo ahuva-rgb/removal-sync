@@ -438,9 +438,10 @@ def classify(group: dict, adjustments: list[dict], returns: list[dict],
     out.update(cost=cost, correct_total=correct, shortfall=short, check_note=" ".join(notes) or None)
     if short / qty < MIN_SHORTFALL:
         return {**out, "verdict": "ok_50" if pct == 50 else "ok"}
-    if pct == 100:
-        # Amazon paid exactly half of the cost: it graded the unit unsellable. A re-evaluation is only accepted for
-        # units reimbursed in sellable condition, so this is declined every time.
+    if pct == 100 and (status or "").upper() != "SELLABLE":
+        # Amazon paid exactly half of the cost AND the ledger does not show the unit sellable before the loss: Amazon
+        # graded it unsellable, and a re-evaluation is only accepted for sellable units. A unit the ledger shows
+        # SELLABLE that was paid at half is a real 100% claim and goes to a task.
         each = paid / qty
         for base in (approved_cost, cost):
             if base and abs(each - Decimal(base) / 2) <= Decimal(base) * HALF_TOLERANCE:
@@ -812,7 +813,12 @@ def attach_invoices(conn, token: str, upc_ids: dict | None = None, limit: int = 
     return out
 
 
-COST_TASK_SECTIONS = ("updated sourcing cost: invoice needed", "updated sourcing cost: denied")
+COST_TASK_SECTIONS = ("updatedsourcingcost:invoiceneeded", "deniedupdatesourcingcost", "updatedsourcingcost:denied")
+COST_DONE_SECTION = "Approved- Sourcing Cost Updated"
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[\s\-\u2013\u2014_]+", "", (name or "").lower())
 
 
 def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
@@ -832,7 +838,7 @@ def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
             pass
     found = 0
     for sec in _asana("GET", f"/projects/{ASANA_PROJECT_GID}/sections", token):
-        if sec["name"].strip().lower() not in COST_TASK_SECTIONS:
+        if not _norm(sec["name"]).startswith(COST_TASK_SECTIONS):
             continue
         for t in _asana("GET", f"/sections/{sec['gid']}/tasks", token,
                         params={"opt_fields": "name,completed", "limit": 100}):
@@ -845,8 +851,13 @@ def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
                 cur.execute("""INSERT INTO cost_update_tasks (asana_task_gid, reimbursement_id, sku, cost)
                                VALUES (%s,%s,%s,%s) ON CONFLICT (asana_task_gid) DO NOTHING""",
                             (t["gid"], parts[2], parts[1], Decimal(m.group(1).replace(",", ""))))
-    out = attach_invoices(conn, token, None, limit=limit, sections=None, table="cost_update_tasks")
+    inv_needed = next((sec["gid"] for sec in _asana("GET", f"/projects/{ASANA_PROJECT_GID}/sections", token)
+                       if _norm(sec["name"]).startswith("updatedsourcingcost:invoiceneeded")), None)
+    # No invoice found -> parked in "Needs invoice: not found" like a case; found later -> back to "invoice needed".
+    out = attach_invoices(conn, token, None, limit=limit,
+                          sections={50: inv_needed, 100: inv_needed} if inv_needed else None, table="cost_update_tasks")
     out["tasks_in_sections"] = found
+    out["moved_to_submitted"] = _cost_tasks_with_case_to_submitted(conn, token)
     # Once Azel moves one of these to "Submitted" (or "SAS case submitted"), she has to check it herself:
     # set the due date 2 days out, once, so it comes back to her.
     with conn.cursor() as cur:
@@ -871,9 +882,9 @@ def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
                 _asana("PUT", f"/tasks/{gid}", token, json={"data": {"due_on": str(check_on)}})
                 _asana("POST", f"/tasks/{gid}/stories", token, json={"data": {"text":
                        f"Check on this on {check_on:%a %b %-d}: open Manage Your Sourcing Cost (or the case) and see "
-                       "whether Amazon approved the cost. Approved = move this task to 'Sourcing cost updated: done' "
-                       "(not to 'Approved', which is for reimbursement cases). Denied = move it to "
-                       "'Updated sourcing cost: denied'. The agent does not watch these, so this check is yours."}})
+                       "whether Amazon approved the cost. Approved = complete this task (the agent files it under "
+                       "'Approved- Sourcing Cost Updated'). Denied = move it to 'Denied- Update Sourcing costs' and keep "
+                       "working it there. The agent does not watch these, so this check is yours."}})
                 bumped += 1
                 done_at = True
             except Exception:
@@ -899,14 +910,48 @@ def attach_cost_task_invoices(conn, token: str, limit: int = 120) -> dict:
     return out
 
 
-COST_DONE_SECTION = "Sourcing cost updated: done"
+def _cost_tasks_with_case_to_submitted(conn, token: str) -> int:
+    """A cost-update task gets a Case ID once Azel has uploaded the invoice / opened the case: it then waits in
+    "Submitted: check in 2 days" like any case, and comes back to her 2 working days later."""
+    secs = {_norm(s["name"]): s["gid"] for s in _asana("GET", f"/projects/{ASANA_PROJECT_GID}/sections", token)}
+    submitted = next((g for n, g in secs.items() if n.startswith("submitted")), None)
+    if not submitted:
+        return 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT asana_task_gid FROM cost_update_tasks WHERE task_completed_at IS NULL")
+        mine = {r[0] for r in cur.fetchall()}
+    moved = 0
+    for n, sec_gid in secs.items():
+        if not (n.startswith(COST_TASK_SECTIONS) or n.startswith("needsinvoice")):
+            continue
+        try:
+            tasks = _asana("GET", f"/sections/{sec_gid}/tasks", token,
+                           params={"opt_fields": "completed,custom_fields.name,custom_fields.display_value", "limit": 100})
+        except Exception:
+            continue
+        for t in tasks:
+            if t["gid"] not in mine or t.get("completed"):
+                continue
+            has_case = any((cf.get("name") or "").lower().startswith(("case id", "sas case")) and cf.get("display_value")
+                           for cf in t.get("custom_fields", []))
+            if not has_case:
+                continue
+            try:
+                _asana("POST", f"/sections/{submitted}/addTask", token, json={"data": {"task": t["gid"]}})
+                with conn.cursor() as cur:   # the 2-day check date is set by the block below on its next pass
+                    cur.execute("UPDATE cost_update_tasks SET check_due_set_at=NULL WHERE asana_task_gid=%s", (t["gid"],))
+                moved += 1
+            except Exception:
+                continue
+    return moved
 
 
 def _tidy_cost_tasks_done(conn, token: str) -> int:
     """Sourcing-cost upload tasks and reimbursement cases are two different things: a finished cost-update task goes
-    to its own "Sourcing cost updated: done" section, never to "Approved" (which holds approved cases)."""
-    secs = {s["name"].strip().lower(): s["gid"] for s in _asana("GET", f"/projects/{ASANA_PROJECT_GID}/sections", token)}
-    done = secs.get(COST_DONE_SECTION.lower())
+    to "Approved- Sourcing Cost Updated", never to the reimbursement Approved section. Completed tasks are also swept
+    out of the working sections (Submitted, invoice needed, denied) on every run."""
+    secs = {_norm(s["name"]): s["gid"] for s in _asana("GET", f"/projects/{ASANA_PROJECT_GID}/sections", token)}
+    done = next((g for n, g in secs.items() if n.startswith("approvedsourcingcost")), None)
     if not done:
         done = _asana("POST", f"/projects/{ASANA_PROJECT_GID}/sections", token,
                       json={"data": {"name": COST_DONE_SECTION}})["gid"]
@@ -914,7 +959,8 @@ def _tidy_cost_tasks_done(conn, token: str) -> int:
         cur.execute("SELECT asana_task_gid FROM cost_update_tasks")
         mine = {r[0] for r in cur.fetchall()}
     moved = 0
-    watch = [g for n, g in secs.items() if n.startswith("approved") or n in COST_TASK_SECTIONS or n.startswith("submitted")]
+    watch = [g for n, g in secs.items() if n.startswith("approvedreimbursement") or n.startswith(COST_TASK_SECTIONS)
+             or n.startswith("submitted") or n.startswith("sascasesubmitted") or n.startswith("needsinvoice")]
     for sec_gid in watch:
         try:
             tasks = _asana("GET", f"/sections/{sec_gid}/tasks", token, params={"opt_fields": "completed", "limit": 100})
