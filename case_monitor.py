@@ -343,7 +343,7 @@ def read_case_replies(conn, token: str, cases: list[tuple], apply: bool) -> dict
             case_id = str(case_id).strip()
             out["cases_checked"] += 1
             try:
-                ids = google_mail.search(CASES_MAILBOX, f'"{case_id}" newer_than:90d', 10)
+                ids = google_mail.search(CASES_MAILBOX, f'"{case_id}" newer_than:90d -from:asana.com', 10)
             except Exception as exc:
                 out["errors"].append(f"{case_id}: {type(exc).__name__}"[:80])
                 continue
@@ -354,6 +354,12 @@ def read_case_replies(conn, token: str, cases: list[tuple], apply: bool) -> dict
                     continue
                 m = google_mail._gmail(CASES_MAILBOX, f"/messages/{mid}", {"format": "full"})
                 heads = {h["name"].lower(): h["value"] for h in m.get("payload", {}).get("headers", [])}
+                if "asana.com" in heads.get("from", "").lower():
+                    # Asana's own "new comment" emails quote the case number. Posting them made a new comment, which made
+                    # a new email, and so on (328 junk comments Dec 12-25). Never a reply from Amazon.
+                    out["asana_mail_skipped"] = out.get("asana_mail_skipped", 0) + 1
+                    seen.add(mid)
+                    continue
                 body = _clean(_body_text(m.get("payload", {})) or m.get("snippet", ""))
                 when = datetime.fromtimestamp(int(m.get("internalDate", 0)) / 1000, timezone.utc)
                 posted = None
